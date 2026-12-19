@@ -6,6 +6,10 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+### Fixed
+
+- Pages over the HTML sanitizer’s per-call limits now publish, read, and export when each block fits.
+
 ## [0.3.2] - 2026-12-19
 
 ### Added

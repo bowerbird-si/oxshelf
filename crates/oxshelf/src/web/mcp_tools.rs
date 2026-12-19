@@ -2,7 +2,7 @@ use oxshelf_core::{
     DomainResult,
     api_content::{ContentList, CoveredContainer, api_timestamp},
     collaboration::{Comment, CommentChange, CommentRepo, Tag, TagRepo},
-    entities::{ContainerPatch, FieldUpdate},
+    entities::{ContainerPatch, ContentOptions, FieldUpdate},
     models::{Entity, EntityKey, EntityType, EntityType::*, Page},
     revisions::{PageInput, content_editor},
     search::{SearchOptions, SearchRunner, SearchScope},
@@ -460,10 +460,11 @@ async fn get(repo: &Repository, actor: &UserContext, key: EntityKey) -> DomainRe
             .await?
             .map(|row| (row.entity, row.data)),
         Page => {
-            let page = repo
+            let mut page = repo
                 .visible_page(actor, key.id)
                 .await?
                 .ok_or(DomainError::NotFound)?;
+            page.html = ContentOptions::default().prepare(&page.html)?.1;
             return Ok(page_json(&page));
         }
     }

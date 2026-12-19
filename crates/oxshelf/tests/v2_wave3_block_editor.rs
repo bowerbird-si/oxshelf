@@ -4415,6 +4415,123 @@ async fn template_search_and_conversion_keep_visibility_native_source_and_diagno
 }
 
 #[tokio::test]
+async fn large_pages_publish_read_and_export() -> Result {
+    let wiki = Wiki::new(true).await?;
+    let token = wiki.token().await?;
+    wiki.page("Link target", "wysiwyg", "<h2>Destination</h2>", None)
+        .await?;
+    let table = format!(
+        "<table><tbody>{}</tbody></table>",
+        "<tr><td>Row marker</td></tr>".repeat(1_500)
+    );
+    let markdown = format!(
+        "<h2 id=\"outline\">Outline</h2>\n\n[[Link target]]\n\n{}\n```mermaid\nflowchart LR\n  A --> B\n```\n\n## Last section\n\nEnd marker",
+        format!("{}\n\n", "Body text. ".repeat(1_000)).repeat(180),
+    );
+    let markdown_html = oxshelf_core::markdown::markdown_to_html(&markdown)?;
+    assert!((1_048_577..2_097_152).contains(&markdown_html.len()));
+    let tables_html = format!(
+        "<h2 id='outline'>Outline</h2><p>[[Link target]]</p>{table}{table}<pre><code class='language-mermaid'>flowchart LR</code></pre><h2>Last section</h2><p>End marker</p>"
+    );
+    assert!(tables_html.len() < 1_048_576);
+
+    // Publish the rendered Markdown as HTML, matching the storage format of imported pages.
+    for (name, html, tables) in [
+        ("Many nodes", tables_html, true),
+        ("Many bytes", markdown_html, false),
+    ] {
+        let page = wiki.page(name, "wysiwyg", &html, None).await?;
+        let path = wiki.path(&page);
+        let response = wiki
+            .request(Method::GET, &path, None, Some(SESSION), false)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK, "{name} reader");
+        let body = response.text().await?;
+        let props = crate::inertia_test::parse_props(&body).ok_or("expected Inertia PageShow props")?;
+        let prose = props["screen"]["html"].as_str().ok_or("missing screen.html")?;
+        for marker in [r#"id="outline""#, "ox-wikilink", "language-mermaid", "End marker"] {
+            assert!(prose.contains(marker), "{name} reader missing {marker}");
+        }
+        let headings = props["shell"]["pageHeadings"]
+            .as_array()
+            .ok_or("missing headings")?;
+        assert!(headings.iter().any(|heading| heading["text"] == "Last section"));
+
+        let response = wiki
+            .client
+            .get(format!("{}/api/pages/{}", wiki.base, page.entity.key.id))
+            .header("authorization", &token)
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK, "{name} REST");
+        let payload: Value = response.json().await?;
+        let rest = payload["html"].as_str().ok_or("missing REST HTML")?;
+        for marker in [r#"id="outline""#, "language-mermaid", "End marker"] {
+            assert!(rest.contains(marker), "{name} REST missing {marker}");
+        }
+        assert_eq!(payload["markdown"], "");
+        if tables {
+            assert_eq!(rest.matches("<td>Row marker</td>").count(), 3_000);
+        }
+
+        for format in ["html", "plaintext", "markdown"] {
+            let response = wiki
+                .request(
+                    Method::GET,
+                    &format!("{path}/export/{format}"),
+                    None,
+                    Some(SESSION),
+                    false,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK, "{name} {format} export");
+            let body = response.text().await?;
+            for marker in ["Outline", "Last section", "End marker"] {
+                assert!(body.contains(marker), "{name} {format} export missing {marker}");
+            }
+            if format == "html" {
+                assert!(body.contains("language-mermaid"));
+            }
+            if tables {
+                assert_eq!(body.matches("Row marker").count(), 3_000, "{format} export");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn large_pages_rest_escapes_only_the_oversized_block() -> Result {
+    let wiki = Wiki::new(true).await?;
+    let token = wiki.token().await?;
+    let page = wiki
+        .page("Legacy import", "wysiwyg", "<p>Placeholder</p>", None)
+        .await?;
+    let imported = format!(
+        "<h2 id='outline'>Outline</h2><pre>{}<script>discard()</script></pre><p>End marker</p>",
+        "x".repeat(1_048_576),
+    );
+    oxshelf_core::db::query("UPDATE wave3_entity_page_data SET html=? WHERE page_id=?")
+        .bind(imported)
+        .bind(page.entity.key.id)
+        .execute(&wiki.pool)
+        .await?;
+    let response = wiki
+        .client
+        .get(format!("{}/api/pages/{}", wiki.base, page.entity.key.id))
+        .header("authorization", token)
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: Value = response.json().await?;
+    let html = payload["html"].as_str().ok_or("missing REST HTML")?;
+    assert!(html.starts_with(r#"<h2 id="outline">Outline</h2>&lt;pre&gt;"#));
+    assert!(html.contains("&lt;script&gt;discard()&lt;/script&gt;&lt;/pre&gt;"));
+    assert!(html.ends_with("<p>End marker</p>"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn tags_only_publish_records_version_for_all_sources() -> Result {
     let wiki = Wiki::new(true).await?;
     for mode in ["html", "blocks", "markdown"] {

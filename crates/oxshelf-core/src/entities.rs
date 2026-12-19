@@ -197,14 +197,103 @@ impl ContentOptions {
     }
 }
 
-// The published purifier deliberately drops form controls and only accepts custom
-// attributes in inert namespaces. Transport just the two BookStack data fields
-// through the sanitizer. Restore fixed disabled controls and serialized DOM
-// attributes, never raw user markup.
+const PURIFIER_BYTES: usize = 1024 * 1024;
+const PURIFIER_NODES: usize = 8_192;
+
 pub(crate) fn purify_wiki(input: &str) -> DomainResult<String> {
-    // Match the purifier's input bound before parsing the transport DOM.
-    if input.len() > 1024 * 1024 {
-        return Ok(wiki_purifier()?.clean(input, None)?);
+    purify_wiki_with_fallback(input, false)
+}
+
+// Legacy REST reads can contain individual blocks that cannot be sanitized.
+// Keep those blocks as inert text and sanitize the rest of the page normally.
+pub(crate) fn purify_wiki_for_legacy_read(input: &str) -> DomainResult<String> {
+    purify_wiki_with_fallback(input, true)
+}
+
+fn purify_wiki_with_fallback(input: &str, escape_oversized: bool) -> DomainResult<String> {
+    use laravel_rust_purifier::PurifierError;
+
+    if input.len() <= PURIFIER_BYTES {
+        match purify_wiki_batch(input) {
+            Err(DomainError::Html(PurifierError::ResourceLimit)) => {}
+            result => return result,
+        }
+    }
+    purify_wiki_blocks(input, escape_oversized)
+}
+
+fn purify_wiki_blocks(input: &str, escape_oversized: bool) -> DomainResult<String> {
+    // Leave room for HTML parser scaffolding and for expansion during the
+    // checkbox/diagram transport and the purifier's normalization passes.
+    const BATCH_BYTES: usize = PURIFIER_BYTES * 3 / 4;
+    const BATCH_NODES: usize = PURIFIER_NODES * 3 / 4;
+
+    let document = dom_query::Document::fragment(input);
+    let mut output = String::new();
+    let mut batch = Vec::new();
+    let (mut bytes, mut nodes) = (0, 0);
+    for node in document.html_root().children_it(false) {
+        let block = node
+            .try_html()
+            .ok_or(laravel_rust_purifier::PurifierError::ResourceLimit)?;
+        let block_nodes = 1 + node.descendants_it().take(PURIFIER_NODES).count();
+        if !batch.is_empty() && (bytes + block.len() > BATCH_BYTES || nodes + block_nodes > BATCH_NODES) {
+            append_purified_blocks(&batch, escape_oversized, &mut output)?;
+            batch.clear();
+            (bytes, nodes) = (0, 0);
+        }
+        bytes += block.len();
+        nodes += block_nodes;
+        batch.push(block);
+    }
+    if !batch.is_empty() {
+        append_purified_blocks(&batch, escape_oversized, &mut output)?;
+    }
+    Ok(output)
+}
+
+fn append_purified_blocks(
+    blocks: &[html5ever::tendril::StrTendril],
+    escape_oversized: bool,
+    output: &mut String,
+) -> DomainResult<()> {
+    use laravel_rust_purifier::PurifierError;
+
+    let mut input = String::new();
+    for block in blocks {
+        input.push_str(block);
+    }
+    match purify_wiki_batch(&input) {
+        Ok(clean) => output.push_str(&clean),
+        // The purifier also has token, depth and output limits; DOM node and
+        // byte counts cannot predict every refusal. Retry at block boundaries.
+        Err(DomainError::Html(PurifierError::ResourceLimit)) if blocks.len() > 1 => {
+            drop(input);
+            let (left, right) = blocks.split_at(blocks.len() / 2);
+            append_purified_blocks(left, escape_oversized, output)?;
+            append_purified_blocks(right, escape_oversized, output)?;
+        }
+        Err(DomainError::Html(PurifierError::ResourceLimit)) if escape_oversized => {
+            for ch in input.chars() {
+                match ch {
+                    '&' => output.push_str("&amp;"),
+                    '<' => output.push_str("&lt;"),
+                    '>' => output.push_str("&gt;"),
+                    _ => output.push(ch),
+                }
+            }
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
+// The published purifier deliberately drops form controls and only accepts custom
+// attributes in inert namespaces. Transport the two wiki data fields and
+// restore fixed disabled controls and serialized DOM attributes after sanitizing.
+fn purify_wiki_batch(input: &str) -> DomainResult<String> {
+    if input.len() > PURIFIER_BYTES {
+        return Err(laravel_rust_purifier::PurifierError::ResourceLimit.into());
     }
     let lowercase = input.to_ascii_lowercase();
     if !["<input", "drawio-diagram", "data-oxshelf-"]
@@ -2981,6 +3070,54 @@ mod tests {
         let fallback = SlugGenerator::slugify("???");
         assert_eq!(fallback.len(), 5);
         assert!(fallback.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn purifier_preserves_the_single_call_output() -> DomainResult<()> {
+        for input in [
+            "<p onclick='x()'>Hello &amp; goodbye</p><script>attack()</script>",
+            "<h2 id='outline'>Outline</h2><table><tr><td>Cell</td></tr></table><a href='javascript:x()'>bad</a>",
+            "<p><input type='checkbox' checked>Done <input type='checkbox'>Next</p>",
+            "<div drawio-diagram='drawing &amp; label'></div><span data-oxshelf-checkbox='checked'>text</span>",
+            "<pre><code class='language-mermaid'>flowchart LR</code></pre>",
+            "Loose <em>text</em><!-- comment --><p>Unclosed <strong>markup",
+        ] {
+            assert_eq!(purify_wiki(input)?, purify_wiki_batch(input)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn purifier_batches_whole_blocks() -> DomainResult<()> {
+        let table = format!(
+            "<table><tbody>{}</tbody></table>",
+            "<tr><td>Cell</td></tr>".repeat(1_500)
+        );
+        let html = format!(
+            "<h2 id='outline'>Outline</h2>{table}{table}<div drawio-diagram='drawing'></div><p><input type='checkbox' checked>Done</p>"
+        );
+        let clean = purify_wiki(&html)?;
+        assert_eq!(clean.matches("<table>").count(), 2);
+        assert_eq!(clean.matches("<td>Cell</td>").count(), 3_000);
+        assert!(clean.contains(r#"id="outline""#));
+        assert!(clean.contains(r#"drawio-diagram="drawing""#));
+        assert!(clean.contains(r#"checked="checked" disabled="disabled""#));
+        Ok(())
+    }
+
+    #[test]
+    fn purifier_rejects_an_oversized_single_block() {
+        for html in [
+            format!("<p>{}</p>", "x".repeat(1024 * 1024)),
+            format!("<ul>{}</ul>", "<li>Cell</li>".repeat(4_200)),
+        ] {
+            assert!(matches!(
+                purify_wiki(&html),
+                Err(DomainError::Html(
+                    laravel_rust_purifier::PurifierError::ResourceLimit
+                ))
+            ));
+        }
     }
 
     #[test]

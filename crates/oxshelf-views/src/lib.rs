@@ -495,7 +495,9 @@ impl ViewEngine {
                     .with_limits(
                         Limits::default()
                             .with_depth(32)
-                            .with_output(4 * 1024 * 1024)
+                            // Layout sections and includes each charge their rendered bytes.
+                            // Allow a 2 MiB page body to pass through the export layout.
+                            .with_output(12 * 1024 * 1024)
                             .with_iterations(20_000)
                             .with_expansion(20_000),
                     )

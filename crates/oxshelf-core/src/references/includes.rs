@@ -1,5 +1,8 @@
 use crate::{
-    DomainError, DomainResult, auth::UserContext, entities::ContentOptions, models::Page,
+    DomainError, DomainResult,
+    auth::UserContext,
+    entities::{ContentOptions, purify_wiki_for_legacy_read},
+    models::Page,
     repository::Repository,
 };
 use dom_query::{Document, NodeRef, SerializableNodeRef};
@@ -84,11 +87,11 @@ impl<'a> PageIncludeParser<'a> {
 
     /// Renders a page for the REST API, including oversized imported pages.
     ///
-    /// For example, an imported page over the purifier limit renders in purified fragments.
+    /// For example, a legacy block that exceeds the purifier limit renders as escaped text.
     pub async fn render_api(&self, page: &Page) -> DomainResult<String> {
         match self.render(page).await {
             Err(DomainError::Html(laravel_rust_purifier::PurifierError::ResourceLimit)) => {
-                purify_large_source(&page.html)
+                purify_wiki_for_legacy_read(&blank_include_tags(&page.html))
             }
             result => result,
         }
@@ -97,7 +100,7 @@ impl<'a> PageIncludeParser<'a> {
     /// Expands up to three levels, then sanitizes the assembled page.
     /// Missing, forbidden, draft and cyclic targets are indistinguishable.
     /// If expansion exceeds the byte limit, returns the sanitized source without expansion.
-    /// An oversized source is returned purified, without attempting expansion.
+    /// If the purified source exceeds the expansion byte limit, returns it without expansion.
     pub async fn render(&self, page: &Page) -> DomainResult<String> {
         let options = ContentOptions::default();
         let (_, html) = options.prepare(&page.html)?;
@@ -154,49 +157,6 @@ impl<'a> PageIncludeParser<'a> {
             Err(error) => Err(error),
         }
     }
-}
-
-// The upstream purifier limits each fragment. Split an oversized imported
-// source at nearby block endings where possible, and only concatenate purified,
-// balanced fragments. A fragment that still cannot be purified is inert text.
-fn purify_large_source(source: &str) -> DomainResult<String> {
-    let source = blank_include_tags(source);
-    let mut pending = vec![source.as_ref()];
-    let mut html = String::new();
-    while let Some(fragment) = pending.pop() {
-        match ContentOptions::default().prepare(fragment) {
-            Ok((_, clean)) => html.push_str(&clean),
-            Err(DomainError::Html(laravel_rust_purifier::PurifierError::ResourceLimit))
-                if fragment.len() > 8192 =>
-            {
-                let mut split = fragment.len() / 2;
-                while !fragment.is_char_boundary(split) {
-                    split -= 1;
-                }
-                if let Some((offset, _)) = fragment[..split].rmatch_indices("</").next()
-                    && split - offset <= 4096
-                    && let Some(end) = fragment[offset..split].find('>')
-                {
-                    split = offset + end + 1;
-                }
-                let (left, right) = fragment.split_at(split);
-                pending.push(right);
-                pending.push(left);
-            }
-            Err(DomainError::Html(laravel_rust_purifier::PurifierError::ResourceLimit)) => {
-                for ch in fragment.chars() {
-                    match ch {
-                        '&' => html.push_str("&amp;"),
-                        '<' => html.push_str("&lt;"),
-                        '>' => html.push_str("&gt;"),
-                        _ => html.push(ch),
-                    }
-                }
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(html)
 }
 
 pub(crate) fn blank_include_tags(text: &str) -> Cow<'_, str> {
