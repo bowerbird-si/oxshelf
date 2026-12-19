@@ -176,6 +176,8 @@ async fn mirror_reports_the_file_with_unstable_html() -> Result<(), Box<dyn std:
 #[tokio::test]
 async fn mirror_dry_run_reports_every_page_over_the_sanitizer_limits()
 -> Result<(), Box<dyn std::error::Error>> {
+    use oxshelf_core::db::query_scalar;
+
     let root = tempfile::tempdir()?;
     let db = root.path().join("wiki.sqlite");
     let pool = DbPool::connect(DbKind::Sqlite, &format!("sqlite://{}?mode=rwc", db.display()), 2).await?;
@@ -206,28 +208,41 @@ async fn mirror_dry_run_reports_every_page_over_the_sanitizer_limits()
         format!("{}\n", "<p>x</p>".repeat(4_095)),
     )?;
     let path = folder.path().to_str().ok_or("non-UTF-8 fixture path")?;
-    let failure = invoke(
-        root.path(),
-        &["mirror:markdown", path, "--book=manual", "--dry-run"],
-    )?;
-    let stderr = String::from_utf8_lossy(&failure.stderr);
-    assert_eq!(failure.status.code(), Some(1), "{stderr}");
-    for message in [
+    let messages = [
         "bytes.md: too large for the HTML sanitizer: 1,048,584 bytes (limit 1,048,576) and about 6 HTML nodes (limit 8,192)",
         "nodes.md: too large for the HTML sanitizer: 32,761 bytes (limit 1,048,576) and about 8,194 HTML nodes (limit 8,192)",
+    ];
+    for (mode, args) in [
+        (
+            "dry run",
+            ["mirror:markdown", path, "--book=manual", "--dry-run"].as_slice(),
+        ),
+        ("real run", ["mirror:markdown", path, "--book=manual"].as_slice()),
     ] {
-        assert!(stderr.contains(message), "{stderr}");
+        let failure = invoke(root.path(), args)?;
+        let stderr = String::from_utf8_lossy(&failure.stderr);
+        assert_eq!(failure.status.code(), Some(1), "{mode}: {stderr}");
+        for message in messages {
+            assert!(stderr.contains(message), "{mode}: {stderr}");
+        }
+        assert!(failure.stdout.is_empty(), "{mode}: stdout must be empty");
+
+        let pages: i64 =
+            query_scalar("SELECT COUNT(*) FROM mirror_entities WHERE type = 'page' AND book_id = ?")
+                .bind(book.entity.key.id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(pages, 0, "{mode}: pages saved in the book");
+
+        let claims: i64 = query_scalar("SELECT COUNT(*) FROM mirror_oxshelf_mirrors")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(claims, 0, "{mode}: mirror claims");
+        let entries: i64 = query_scalar("SELECT COUNT(*) FROM mirror_oxshelf_mirror_entries")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(entries, 0, "{mode}: mirror entries");
     }
-    assert!(
-        repo.list_visible_entities(&actor, oxshelf_core::models::EntityType::Page)
-            .await?
-            .iter()
-            .all(|row| row.book_id != Some(book.entity.key.id))
-    );
-    let claims: i64 = oxshelf_core::db::query_scalar("SELECT COUNT(*) FROM mirror_oxshelf_mirrors")
-        .fetch_one(&pool)
-        .await?;
-    assert_eq!(claims, 0);
     Ok(())
 }
 
