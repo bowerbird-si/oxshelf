@@ -12,7 +12,7 @@ use oxshelf_core::{
     db::{DbKind, DbPool, Sql},
     entities::{ContainerInput, CopyInput},
     media::{ImageService, MediaStorage, PageImageKind},
-    mirror::apply::{Options, detach, run},
+    mirror::apply::{Error as MirrorError, Options, detach, run},
     models::{EntityKey, EntityType},
     permissions::{EntityPermissionRule, PermissionsUpdater},
     references::{ReferenceStore, ReferenceUpdater},
@@ -55,6 +55,7 @@ async fn exercise(kind: DbKind) -> Result {
             name: Some("Destination"), ..Default::default()
         }).await?;
         let folder = tempfile::tempdir()?;
+        assert_empty_folder_claim(&repo, &actor, &book.entity, folder.path()).await?;
         std::fs::write(
             folder.path().join("guide.md"),
             "# Guide\n\n[Second](second.md#details)\n\n[Outside](https://wiki.example.test/books/outside/page/destination)",
@@ -142,6 +143,63 @@ async fn exercise(kind: DbKind) -> Result {
     let cleanup = ns.clean().await;
     result.unwrap_or_else(|panic| resume_unwind(panic))?;
     cleanup
+}
+
+async fn assert_empty_folder_claim(
+    repo: &Repository,
+    actor: &oxshelf_core::auth::UserContext,
+    book: &oxshelf_core::models::Entity,
+    folder: &Path,
+) -> Result {
+    let dry = Options {
+        dry_run: true,
+        ..Options::default()
+    };
+    run(repo, actor, &book.slug, folder, &dry).await?;
+    assert!(repo.visible_mirror_source(actor, book.key).await?.is_none());
+
+    let report = run(repo, actor, &book.slug, folder, &Options::default()).await?;
+    assert_eq!(report.pages.created, 0);
+    assert_eq!(report.chapters.created, 0);
+    assert_eq!(
+        repo.visible_mirror_source(actor, book.key).await?,
+        Some((".".into(), None))
+    );
+
+    assert!(matches!(
+        repo.create_page(
+            actor,
+            book.key.id,
+            None,
+            &PageInput {
+                name: Some("New page"),
+                ..Default::default()
+            }
+        )
+        .await,
+        Err(DomainError::MirroredReadOnly { .. })
+    ));
+    assert!(matches!(
+        repo.create_chapter(
+            actor,
+            book.key.id,
+            &ContainerInput {
+                name: "New chapter",
+                ..Default::default()
+            }
+        )
+        .await,
+        Err(DomainError::MirroredReadOnly { .. })
+    ));
+    let different = Options {
+        id_key: "other-id",
+        ..Options::default()
+    };
+    assert!(matches!(
+        run(repo, actor, &book.slug, folder, &different).await,
+        Err(MirrorError::Usage("--id-key does not match the book's mirror"))
+    ));
+    Ok(())
 }
 
 #[tokio::test]

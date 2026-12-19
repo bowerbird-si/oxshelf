@@ -172,7 +172,7 @@ async fn run_before_apply(
     if options.dry_run {
         initial.describe_preview();
     }
-    if options.dry_run || is_unchanged(&initial) {
+    if options.dry_run || is_unchanged(&observed, &initial) {
         return Ok(initial.report);
     }
 
@@ -184,7 +184,7 @@ async fn run_before_apply(
     let current = load_state(&repo, &mut tx, &actor, book_slug, options.id_key).await?;
     if current != observed {
         initial = build_plan(&current)?;
-        if is_unchanged(&initial) {
+        if is_unchanged(&current, &initial) {
             tx.rollback().await?;
             return Ok(initial.report);
         }
@@ -504,8 +504,11 @@ async fn load_state(
     })
 }
 
-fn is_unchanged(plan: &plan::Plan) -> bool {
-    plan.removals.is_empty() && plan.entries.iter().all(|entry| entry.action == Action::Unchanged)
+fn is_unchanged(state: &MirrorState, plan: &plan::Plan) -> bool {
+    // load_state validates the requested ID key whenever a claim exists.
+    state.mirror.is_some()
+        && plan.removals.is_empty()
+        && plan.entries.iter().all(|entry| entry.action == Action::Unchanged)
 }
 
 async fn snapshot(
