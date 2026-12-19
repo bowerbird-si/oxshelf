@@ -112,6 +112,72 @@ async function targets(origin) {
   return (await fetch(`${origin}/json/list`)).json();
 }
 
+async function openLargeTables(cdp, { page, book, marker, rows, tables }) {
+  const pageUrl = fixture.base + page;
+  const bookUrl = fixture.base + book;
+  const timeoutMs = 60_000;
+
+  // Record DOM availability inside Chromium, before the next CDP poll.
+  await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: `
+    (() => {
+      const observer = new MutationObserver(() => {
+        if (location.href !== ${JSON.stringify(pageUrl)}) return;
+        const mounted = performance.now();
+        const reader = document.querySelector('[data-ox-page-content]');
+        if (!reader) return;
+        const tables = reader.querySelectorAll('table');
+        const rows = reader.querySelectorAll('tr').length;
+        if (tables.length !== ${tables} || rows !== ${rows}) return;
+        const markerCells = tables[133].querySelectorAll('td');
+        if (![...markerCells].some((cell) => cell.textContent.includes(${JSON.stringify(marker)}))) return;
+        window.mirrorLargeRows = { rows, tables: tables.length, mounted };
+        observer.disconnect();
+      });
+      observer.observe(document, { childList: true, subtree: true });
+    })();
+  ` });
+
+  await cdp.send('Page.navigate', { url: pageUrl });
+  const full = await cdp.waitFor(`(() => {
+    const rendered = window.mirrorLargeRows;
+    const nav = performance.getEntriesByType('navigation')[0];
+    if (!rendered || !nav?.loadEventEnd) return false;
+    return {
+      visit: 'document',
+      ttfbMs: nav.responseStart,
+      responseMs: nav.responseEnd,
+      domContentLoadedMs: nav.domContentLoadedEventEnd,
+      loadMs: nav.loadEventEnd,
+      rowsRenderedMs: rendered.mounted,
+      rows: rendered.rows,
+      tables: rendered.tables,
+    };
+  })()`, 'large mirrored page and document load', timeoutMs);
+  console.log(JSON.stringify(full));
+  assert.ok(Math.max(full.loadMs, full.rowsRenderedMs) <= timeoutMs);
+
+  await cdp.send('Page.navigate', { url: bookUrl });
+  const link = `[...document.links].find((link) => link.href === ${JSON.stringify(pageUrl)})`;
+  await cdp.waitFor(
+    `location.href === ${JSON.stringify(bookUrl)} && Boolean(${link})`,
+    'large mirrored page link on the book',
+    timeoutMs,
+  );
+  await cdp.eval(`window.mirrorClickStart = performance.now(); (${link}).click()`);
+  const inertia = await cdp.waitFor(`(() => {
+    const rendered = window.mirrorLargeRows;
+    if (!rendered) return false;
+    return {
+      visit: window.mirrorClickStart === undefined ? 'document fallback' : 'inertia',
+      rowsRenderedMs: rendered.mounted - (window.mirrorClickStart ?? 0),
+      rows: rendered.rows,
+      tables: rendered.tables,
+    };
+  })()`, 'large mirrored page after clicking the book link', timeoutMs);
+  console.log(JSON.stringify(inertia));
+  assert.ok(inertia.rowsRenderedMs <= timeoutMs);
+}
+
 async function run() {
   const endpoint = new URL(await waitForWsEndpoint(chrome));
   const origin = `http://${endpoint.host}`;
@@ -141,6 +207,10 @@ async function run() {
     return rect && rect.top >= 0 && rect.bottom < innerHeight;
   })()`;
   try {
+    if (fixture.largeTables) {
+      await openLargeTables(cdp, fixture.largeTables);
+      return;
+    }
     await openGuide();
     assert.equal(await cdp.eval(`document.querySelector('a[href="${fixture.base + fixture.guide}/edit"], a[href$="${fixture.guide}/edit"]') !== null`), false);
     await cdp.waitFor('document.querySelectorAll("pre code.language-mermaid").length === 7', 'seven Mermaid fences');
@@ -180,6 +250,8 @@ async function run() {
       url: location.href,
       heading: document.getElementById('some-heading')?.getBoundingClientRect()?.toJSON(),
       title: document.title,
+      tables: document.querySelectorAll('[data-ox-page-content] table').length,
+      rows: document.querySelectorAll('[data-ox-page-content] tr').length,
       scroll: scrollY,
       headings: [...document.querySelectorAll('h2')].slice(0, 5).map((heading) => heading.id),
     })`), errors);

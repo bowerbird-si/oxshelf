@@ -6003,6 +6003,115 @@ timeline
         "guide": format!("/books/{}/page/guide", wiki.book.slug),
         "other": format!("/books/{}/page/other", wiki.book.slug),
     });
+    run_mirror_browser(&browser, &fixtures).await
+}
+
+#[tokio::test]
+async fn chromium_markdown_mirror_large_tables() -> Result {
+    if std::env::var("OXSHELF_RUN_BROWSER_TESTS").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    let browser = std::env::var_os("CHROMIUM").ok_or("CHROMIUM is required for the mirror browser test")?;
+
+    use std::fmt::Write as _;
+    const TABLES: usize = 267;
+    const ROWS: usize = 5_733;
+    const MARKER: &str = "zebracorn";
+    const MIB: usize = 1024 * 1024;
+    let marker_label = format!("Tray label: {MARKER}.");
+    let mut markdown = String::from("# Large tables\n\n");
+    let mut item = 0;
+    for table in 1..=TABLES {
+        writeln!(
+            markdown,
+            "## Batch {table:03}\n\nItems recorded during the shelf inventory.\n"
+        )?;
+        markdown.push_str(
+            "| Item | Type | Label | Quantity | Date | Packing notes |\n\
+             | --- | --- | --- | --- | --- | --- |\n",
+        );
+        let body_rows = if table <= 141 { 20 } else { 21 };
+        for quantity in 1..=body_rows {
+            item += 1;
+            let label = if table == 134 && quantity == 1 {
+                marker_label.as_str()
+            } else {
+                "Tray label: standard."
+            };
+            writeln!(
+                markdown,
+                "| Item {item:04} | Small modular shelf widget | {label:30} | {quantity:6} | 2026-01-15 | \
+                 Packed in a plain carton and set aside for the next stock and shelf review |"
+            )?;
+        }
+        markdown.push('\n');
+    }
+    assert!(((95 * MIB).div_ceil(100)..=105 * MIB / 100).contains(&markdown.len()));
+    assert_eq!(markdown.matches(MARKER).count(), 1);
+    let wiki = Wiki::new(false).await?;
+    let folder = tempfile::tempdir()?;
+    std::fs::write(folder.path().join("large-tables.md"), markdown.as_bytes())?;
+    let report = oxshelf_core::mirror::apply::run(
+        &wiki.repo,
+        &wiki.admin,
+        &wiki.book.slug,
+        folder.path(),
+        &Default::default(),
+    )
+    .await?;
+    assert_eq!(report.pages.created, 1);
+
+    let pages = wiki
+        .repo
+        .list_visible_entities(&wiki.admin, oxshelf_core::models::EntityType::Page)
+        .await?;
+    let row = pages
+        .iter()
+        .find(|row| row.book_id == Some(wiki.book.key.id))
+        .ok_or("missing mirrored page")?;
+    let page = wiki.repo.page(row.key.id).await?.ok_or("missing mirrored page")?;
+    println!(
+        "Mirrored table fixture: {} Markdown bytes, {} stored HTML bytes",
+        markdown.len(),
+        page.html.len()
+    );
+    assert_eq!(page.html.matches("<table").count(), TABLES);
+    assert_eq!(page.html.matches("<tr").count(), ROWS);
+
+    let search: Value = wiki
+        .client
+        .get(format!("{}/api/search?query={MARKER}", wiki.base))
+        .header("authorization", wiki.token().await?)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert!(
+        search["data"].as_array().is_some_and(|results| {
+            results
+                .iter()
+                .any(|result| result["type"] == "page" && result["id"] == page.entity.key.id)
+        }),
+        "search for {MARKER} did not return the mirrored page: {search}"
+    );
+
+    let fixtures = json!({
+        "base": wiki.base,
+        "cookie": wiki.cookie,
+        "session": SESSION,
+        "largeTables": {
+            "page": wiki.path(&page),
+            "book": format!("/books/{}", wiki.book.slug),
+            "marker": MARKER,
+            "tables": TABLES,
+            "rows": ROWS,
+        },
+    });
+    run_mirror_browser(&browser, &fixtures).await
+}
+
+async fn run_mirror_browser(browser: &std::ffi::OsStr, fixtures: &Value) -> Result {
     use tokio::io::AsyncWriteExt as _;
     let mut child = tokio::process::Command::new("node")
         .current_dir(ROOT)
@@ -6017,7 +6126,7 @@ timeline
         .stdin
         .take()
         .ok_or("missing browser fixture input")?
-        .write_all(&serde_json::to_vec(&fixtures)?)
+        .write_all(&serde_json::to_vec(fixtures)?)
         .await?;
     let output = child.wait_with_output().await?;
     assert!(
@@ -6026,6 +6135,7 @@ timeline
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    print!("{}", String::from_utf8_lossy(&output.stdout));
     Ok(())
 }
 
