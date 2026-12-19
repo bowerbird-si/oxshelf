@@ -47,9 +47,9 @@ package in the other language. Run `scripts/kit readme` online to update the sec
 
 ## The badge row
 
-One line, directly under the title, at most seven badges, always in this order. `kit readme` writes it
-between the `<!-- kit:badges -->` markers from the repository's own files; never edit it by hand or add
-badges beside it.
+One line directly under the title with at most seven signal badges in the order below, then the
+community link. `kit readme` writes the row between the `<!-- kit:badges -->` markers. Never edit it by
+hand or add badges beside it.
 
 | # | Badge | Rust | Go |
 | --- | --- | --- | --- |
@@ -61,6 +61,7 @@ badges beside it.
 | 6 | Toolchain | MSRV | Go version |
 | 7 | Licence | MIT (left out for mixed-licence workspaces or to stay within seven) | MIT |
 | 8 | Safety | `unsafe` forbidden (every first-party library crate), or OpenSSF Scorecard once its report is published | Scorecard once published |
+| | Community | Static Discord link to https://bowerbird.si/community, outside the signal cap | same |
 
 The docs badge links the guide on the docs site when `[readme] listed = true`, and `docs/index.md` otherwise.
 Set `listed = true` as soon as the package's listing is approved, before the site lists it: the site only
@@ -68,8 +69,8 @@ lists packages that say `true` at the pinned commit.
 In the release pull request that adds the first dated changelog section, set `status` to `alpha`, `beta`
 or `stable` and run `scripts/kit readme`; the badges then stay the same when the tag is created.
 
-Never: download counts (until they are worth showing), stars, "made with", social badges, or a badge for
-something CI doesn't check.
+Skip download counts until they are worth showing. Omit star and social counts, vanity badges such as
+"made with", and badges for things CI doesn't check. The Discord badge shows no count.
 
 ## Generated sections
 

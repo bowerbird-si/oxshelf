@@ -74,7 +74,7 @@ package, and 8 or more for a multi-crate or framework-core package.
   independent Rust workspace (`independent_crates = true`), apply this rule per published crate.
   `kit release --apply` switches the package's own git installs to registry installs at the first
   release. `oss-check` fails if a released artifact's `docs/home.toml` install still uses git.
-  Once released, prefer minor ranges (`"0.3"`) in `Cargo.toml` snippets unless pinning a CLI release.
+  Once released, prefer minor ranges (`"0.4"`) in `Cargo.toml` snippets unless pinning a CLI release.
 - Don't restate volatile release facts (exact patch version, MSRV, framework patch, licence text)
   across many pages where they go stale; the site renders those facts from `CHANGELOG.md`, manifests
   and `LICENSE`.
