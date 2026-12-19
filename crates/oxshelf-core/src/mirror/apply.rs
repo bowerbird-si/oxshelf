@@ -142,9 +142,12 @@ async fn run_before_apply(
     }
     let bases = BaseUrls::new(options.files_url, options.images_url).map_err(Error::LinkBase)?;
     let observed = {
-        let mut db = repo.pool.acquire().await?;
-        let actor = repo.user_context_on(&mut db, actor.id()).await?;
-        load_state(repo, &mut db, &actor, book_slug, options.id_key).await?
+        // Read the claim and occupancy before or after a competing first run commits.
+        let mut snapshot = repo.pool.begin_snapshot().await?;
+        let actor = repo.user_context_on(&mut snapshot, actor.id()).await?;
+        let state = load_state(repo, &mut snapshot, &actor, book_slug, options.id_key).await?;
+        snapshot.commit().await?;
+        state
     };
     let index = scan::scan(folder)?;
     let tree = hierarchy::build(&index, options.id_key)?;
@@ -485,6 +488,13 @@ async fn load_state(
     let book = target_book(repo, db, actor, book_slug).await?;
     let book_id = book.key.id;
     let mirror = store::load_mirror(db, &repo.prefix, book_id).await?;
+    #[cfg(all(test, unix))]
+    if let Ok(Some((observed, resume))) =
+        concurrency_tests::AFTER_CLAIM_READ.try_with(|pause| pause.borrow_mut().take())
+    {
+        observed.notify_one();
+        resume.notified().await;
+    }
     let records = if let Some(claim) = &mirror {
         if claim.id_key != id_key {
             return Err(Error::Usage("--id-key does not match the book's mirror"));
@@ -811,3 +821,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "apply_tests.rs"]
+mod concurrency_tests;
