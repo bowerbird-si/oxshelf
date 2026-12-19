@@ -640,6 +640,17 @@ fn cookie<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option<&'a str> {
 
 fn session_evidence_valid(app: &WebApp, session: &Session, user_id: u32) -> bool {
     let social = app.config.social();
+    // A login started by another method before GitHub-only mode was turned on can't finish under it.
+    if social.github_login_only()
+        && session.user_id.is_none()
+        && session
+            .mfa
+            .pending_login
+            .as_ref()
+            .is_some_and(|pending| !matches!(pending.method.as_str(), "github" | "sign_in_code"))
+    {
+        return false;
+    }
     if social.github_allowed_orgs().is_empty() {
         return true;
     }

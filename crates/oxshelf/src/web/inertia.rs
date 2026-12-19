@@ -522,6 +522,7 @@ async fn shared_props(req: &WebRequest<'_>, include_nav: bool) -> Result<Map<Str
             "locale": req.ctx.locale,
             "version": crate::version(),
             "authMethod": req.app.config.auth_method().as_str(),
+            "githubOnly": req.app.config.social().github_login_only(),
             "oidcName": req.app.config.oidc().name,
             "saml2Name": req.app.config.saml2().name,
             "logoutUrl": req.app.location(logout_path),

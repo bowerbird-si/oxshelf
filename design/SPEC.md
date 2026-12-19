@@ -417,8 +417,9 @@ BookStack has no such feature. Without the new keys, GitHub sign-in behaves exac
     to the raw `/user` `id`, both compared as `u64`.
   - Refusal reasons: `pending` (a valid pending invitation), `not_member` (every organization answered
     `404`), or `unverified` (anything else).
-  - A refusal flashes the message for its reason, records an `auth_login_refused` activity and a `warn` log
-    line, and redirects to `/login`.
+  - A refusal flashes the message for its reason, records an audit-only `auth_login_refused` activity (no
+    webhooks) and a `warn` log line, and redirects to `/login`, or to "My account" for a signed-in member
+    linking GitHub.
 - **Registration:**
   - With the list set, the email is the single `primary`, `verified` entry from OxShelf's own
     `GET https://api.github.com/user/emails?per_page=100`, under a 10 s deadline.

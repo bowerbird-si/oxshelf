@@ -14,6 +14,7 @@ import {
   Input,
   Label,
 } from '@/components/ui';
+import { useAuth } from '@/composables/useAuth';
 import { mountUrl } from '@/lib/utils';
 
 interface RoleOption {
@@ -38,6 +39,7 @@ const props = defineProps<{
   auth_method?: string;
   can_manage_api_tokens?: boolean;
 }>();
+const { app } = useAuth();
 
 const isEdit = computed(() => props.action === 'edit' && Boolean(props.user));
 const selectedRoles = ref<number[]>((props.user?.roles ?? []).map((r) => r.id));
@@ -172,7 +174,10 @@ function confirmDelete(): void {
               </div>
             </div>
 
-            <label v-if="!isEdit && props.auth_method === 'standard'" class="inline-flex items-center gap-2 text-sm">
+            <label
+              v-if="!isEdit && props.auth_method === 'standard' && !app?.githubOnly"
+              class="inline-flex items-center gap-2 text-sm"
+            >
               <Checkbox v-model="form.send_invite" />
               Send an email invitation link instead of setting a password now
             </label>

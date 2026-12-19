@@ -436,10 +436,15 @@ async fn github_gate_refuses_linking_and_existing_accounts_with_audit_and_no_tok
             .await?
             .status(302);
         let (reply, _) = github_callback(&mut signed_in, "/login/service/github").await?;
-        assert_eq!(reply.location()?, "/login");
+        assert_eq!(reply.location()?, "/my-account/auth#social_accounts");
         assert_no_credential(&reply, GITHUB_TEST_TOKEN);
         assert!(!github_account_exists(&fixture).await?);
-        signed_in.get("/my-account/auth").await?.status(200);
+        let account = signed_in.get("/my-account/auth").await?;
+        account.status(200);
+        assert!(
+            account.text.contains("is not a member"),
+            "a refused link must show its reason on the account page"
+        );
 
         link_fixture_admin(&fixture).await?;
         let mut guest = server.client();
@@ -1101,6 +1106,47 @@ async fn github_only_ends_pre_existing_password_sessions_only_when_the_org_list_
                 page.status(200);
             }
         }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn github_only_ends_a_pending_password_login_from_before_the_mode() -> Result<()> {
+    live(|fixture| async move {
+        let key = oxshelf_core::config::AppKey::parse(FIXTURE_KEY)?;
+        MfaValueRepo::new(&fixture.repo)
+            .upsert_backup_codes(Some(&key), 1, &["abc12-def34".into()])
+            .await?;
+        let mut before_env = github_gate_env();
+        before_env.push(("APP_KEY", FIXTURE_KEY.into()));
+        let before = Server::start(&fixture, before_env, None, None).await?;
+        let mut client = before.client();
+        let reply = client.login_standard(ADMIN_EMAIL, ADMIN_PASS).await?;
+        assert_eq!(reply.location()?, "/mfa/verify");
+        let id = client.session_id()?;
+        let bytes = session_store(&before).read(id)?.ok_or("no pending session")?;
+
+        let mut env = github_only_env();
+        env.retain(|(key, _)| *key != "GITHUB_ALLOWED_ORGS");
+        let server = Server::start(&fixture, env, None, None).await?;
+        session_store(&server).write(id, &bytes)?;
+        let mut moved = server.client();
+        moved.cookie = client.cookie.clone();
+        assert_eq!(moved.get("/mfa/verify").await?.location()?, "/login");
+        let csrf = moved
+            .get("/login?prevent_auto_init=true")
+            .await?
+            .token()?
+            .to_owned();
+        let response = moved
+            .post_form(
+                "/mfa/backup_codes/verify",
+                &[("_token", &csrf), ("code", "abc12-def34")],
+            )
+            .await?;
+        assert_ne!(response.location().ok(), Some("/"));
+        assert_eq!(moved.get("/my-account/auth").await?.location()?, "/login");
         Ok(())
     })
     .await

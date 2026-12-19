@@ -599,7 +599,7 @@ function disconnectSocial(driver: string): void {
               <Badge v-if="connectedSocial.has(driver)" variant="secondary" size="sm">Connected</Badge>
             </div>
             <Button
-              v-if="connectedSocial.has(driver)"
+              v-if="connectedSocial.has(driver) && !(driver === 'github' && app?.githubOnly)"
               variant="outline"
               size="xs"
               class="text-destructive hover:text-destructive"
@@ -607,7 +607,7 @@ function disconnectSocial(driver: string): void {
             >
               Disconnect
             </Button>
-            <Button v-else variant="outline" size="xs" as-child>
+            <Button v-else-if="!connectedSocial.has(driver)" variant="outline" size="xs" as-child>
               <a :href="mountUrl(`/login/service/${driver}`)">Connect</a>
             </Button>
           </div>

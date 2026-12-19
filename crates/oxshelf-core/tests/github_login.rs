@@ -54,7 +54,7 @@ fn configuration_validates_the_org_list_and_recheck_interval() {
     assert_eq!(orgs[1].id(), u64::MAX);
     assert_eq!(valid.social().github_org_recheck_minutes(), 480);
 
-    for invalid in ["", "4", "10081", "5.5", "-5", "invalid"] {
+    for invalid in ["", "4", "10081", "5.5", "-5", "+5", "invalid"] {
         assert!(
             matches!(
                 OxShelfConfig::from_pairs([("APP_ENV", "local"), ("GITHUB_ORG_RECHECK_MINUTES", invalid)]),
@@ -117,4 +117,11 @@ fn configuration_requires_an_exclusive_standard_github_driver_and_key() {
     ]))
     .unwrap();
     assert!(config.should_auto_initiate());
+}
+
+#[test]
+fn the_refusal_event_stays_out_of_the_bookstack_catalog() {
+    use oxshelf_core::activity::ActivityType;
+    assert!(!ActivityType::all().contains(&ActivityType::AUTH_LOGIN_REFUSED));
+    assert!(ActivityType::all().contains(&ActivityType::AUTH_LOGIN));
 }

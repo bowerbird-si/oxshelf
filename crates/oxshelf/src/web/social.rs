@@ -420,6 +420,10 @@ async fn refuse_github_login(
     req.app.repo.audit_github_login_refused(actor_id, &detail).await?;
     let message = translate(req, key, &[]);
     req.flash("error", &message);
+    // A signed-in member was linking GitHub: `/login` would send them home and drop the message.
+    if req.session.user_id.is_some() {
+        return Ok(req.redirect("/my-account/auth#social_accounts"));
+    }
     Ok(req.redirect("/login"))
 }
 

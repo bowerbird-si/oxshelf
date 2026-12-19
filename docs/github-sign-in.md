@@ -36,8 +36,9 @@ Then install it on every organization in your list. Use the app's **client ID**,
 for `GITHUB_APP_ID`.
 
 **SAML single sign-on.** If an organization enforces SAML SSO, people need an active SSO session for it on
-GitHub when they sign in to OxShelf. Without one, GitHub doesn't confirm the membership, and the sign-in
-is refused with a message that names single sign-on as a possible cause.
+GitHub when they sign in to OxShelf, and GitHub asks them to authorize the app for that organization's SSO
+the first time. Without that, GitHub doesn't confirm the membership, and the sign-in is refused with a
+message that names single sign-on as a possible cause.
 
 **Find each organization's ID.** The list pins every organization by its numeric ID as well as its name.
 GitHub frees an organization's old name after a rename, and the ID stops someone else's new organization
@@ -153,7 +154,8 @@ whole check), or an answer OxShelf can't read. The person sees one of three mess
 
 Each refusal adds an `auth_login_refused` entry to the audit log, with the GitHub user ID, the GitHub
 username and the reason, and logs a warning. The entry is OxShelf's own; BookStack has no such audit
-type.
+type. It appears in the audit log's event filter when an organization list is set. It doesn't trigger
+webhooks, because anyone with a GitHub account can cause one.
 
 OxShelf uses the GitHub access token only for these requests. It never logs, stores or shows the token.
 
@@ -162,7 +164,9 @@ OxShelf uses the GitHub access token only for these requests. It never logs, sto
 - **Existing accounts** are matched by GitHub's numeric user ID, which a person can't change. There is no
   matching by email: an existing account gets GitHub sign-in only when its owner connects GitHub on "My
   account".
-- **New accounts** are created at first sign-in only when `GITHUB_AUTO_REGISTER=true`, and only for members.
+- **New accounts** are created at first sign-in only when `GITHUB_AUTO_REGISTER=true`. With an
+  organization list, that's only for members. Without a list, any GitHub account qualifies, even in
+  GitHub-only mode; OxShelf warns at startup about that combination.
   OxShelf takes the email from GitHub's list of the person's addresses: the one primary address, verified on
   GitHub. If there isn't exactly one, the sign-in is refused, and the person can fix it on GitHub.
 - **Allowed email domains.** If you restrict registration to certain email domains, the restriction applies
@@ -191,7 +195,8 @@ Admins can't send or resend invitations, from the web or through the API. People
 from their account, because that would lock them out. Email confirmation still works, because it never
 signs anyone in.
 
-Passwords already stored on accounts stay in the database, but nothing accepts them while the mode is on.
+Passwords already stored on accounts stay in the database, but nothing signs anyone in with them while the
+mode is on. A signed-in member can still change their own password, which asks for the current one.
 Admins can still create an account by hand. The form asks for a password, which is just as unusable; the
 person signs in once with a [sign-in code](#the-way-back-in-sign-in-codes) and connects GitHub on "My
 account".
@@ -237,8 +242,10 @@ enter it on, `<APP_URL>/login/code`:
 - **It needs `APP_KEY`.** Codes are signed with a key derived from it, and nothing is stored.
 - **It exists only in GitHub-only mode.** Otherwise the page answers `404`, the command refuses, and the
   password form is the way in.
+- **The page allows 30 attempts a minute** from one client.
 
-A session started with a code ends on the same clock as a GitHub session.
+With an organization list, a session started with a code ends on the same clock as a GitHub session,
+`GITHUB_ORG_RECHECK_MINUTES` after sign-in. Without a list, there is no such clock.
 
 ## Limits
 

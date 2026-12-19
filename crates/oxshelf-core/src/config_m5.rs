@@ -1065,10 +1065,9 @@ impl SocialConfig {
             .unwrap_or_default();
         let github_login_only = bool_setting(get("GITHUB_LOGIN_ONLY"), "GITHUB_LOGIN_ONLY", false)?;
         let github_org_recheck_minutes = match get("GITHUB_ORG_RECHECK_MINUTES") {
-            Some(raw) => raw
-                .trim()
-                .parse::<u64>()
-                .ok()
+            Some(raw) => Some(raw.trim())
+                .filter(|raw| !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|raw| raw.parse::<u64>().ok())
                 .filter(|value| (5..=10080).contains(value))
                 .ok_or(ConfigError::Invalid("GITHUB_ORG_RECHECK_MINUTES"))?,
             None => 480,

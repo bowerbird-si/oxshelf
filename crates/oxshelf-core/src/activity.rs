@@ -35,6 +35,12 @@ macro_rules! activity_types {
     };
 }
 
+impl ActivityType {
+    /// OxShelf's own audit-only event for a refused GitHub organization check. It isn't one of
+    /// BookStack's types, so [Self::all] leaves it out, and it never reaches webhooks.
+    pub const AUTH_LOGIN_REFUSED: &'static str = "auth_login_refused";
+}
+
 activity_types! {
     PAGE_CREATE = "page_create",
     PAGE_UPDATE = "page_update",
@@ -79,7 +85,6 @@ activity_types! {
     AUTH_PASSWORD_RESET = "auth_password_reset_request",
     AUTH_PASSWORD_RESET_UPDATE = "auth_password_reset_update",
     AUTH_LOGIN = "auth_login",
-    AUTH_LOGIN_REFUSED = "auth_login_refused",
     AUTH_REGISTER = "auth_register",
     MFA_SETUP_METHOD = "mfa_setup_method",
     MFA_REMOVE_METHOD = "mfa_remove_method",
@@ -490,6 +495,9 @@ impl Repository {
 
     /// Records a refused GitHub membership check using OxShelf's own `auth_login_refused` type.
     ///
+    /// The row is audit-only: anyone with a GitHub account can cause one, so it doesn't reach webhooks
+    /// or activity listeners.
+    ///
     /// ```no_run
     /// # async fn example(repo: &oxshelf_core::repository::Repository, actor_id: u32) -> oxshelf_core::DomainResult<()> {
     /// repo.audit_github_login_refused(actor_id, "github; (42) jane; not_member").await?;
@@ -498,16 +506,16 @@ impl Repository {
     /// ```
     pub async fn audit_github_login_refused(&self, actor_id: u32, detail: &str) -> DomainResult<()> {
         let mut tx = self.pool.begin_write().await?;
-        let event = self
-            .record_activity_with_ip(
-                &mut tx,
-                actor_id,
-                ActivityType::AUTH_LOGIN_REFUSED,
-                ActivityDetail::Text(detail.to_owned()),
-                None,
-            )
-            .await?;
-        self.commit_with_activities(tx, [&event]).await
+        self.record_activity_with_ip(
+            &mut tx,
+            actor_id,
+            ActivityType::AUTH_LOGIN_REFUSED,
+            ActivityDetail::Text(detail.to_owned()),
+            None,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Records an MFA self-service setup or removal event (`mfa_setup_method` or `mfa_remove_method`).

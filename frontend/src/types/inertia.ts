@@ -23,6 +23,7 @@ export interface AppConfig {
   locale: string;
   version: string;
   authMethod: 'standard' | 'ldap' | 'oidc' | 'saml2' | string;
+  githubOnly: boolean;
   oidcName: string;
   saml2Name: string;
   registrationEnabled: boolean;

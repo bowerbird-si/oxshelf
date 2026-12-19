@@ -238,7 +238,8 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
             if !actor.has(Permission::SettingsManage) {
                 return Err(forbidden());
             }
-            let data = audit_data(&req.app.repo, actor, &req.query, &req.ctx.locale).await?;
+            let github_refusals = !req.app.config.social().github_allowed_orgs().is_empty();
+            let data = audit_data(&req.app.repo, actor, &req.query, &req.ctx.locale, github_refusals).await?;
             req.render("settings.audit", data).await
         }
         ["settings", "webhooks", rest @ ..] => webhooks(req, rest).await,
@@ -303,6 +304,7 @@ pub(super) async fn audit_data(
     actor: &oxshelf_core::auth::UserContext,
     query_params: &super::QueryParams,
     locale: &str,
+    github_refusals: bool,
 ) -> Result<Value> {
     let path = "/settings/audit";
     let query = |key| query_params.text(key);
@@ -372,7 +374,10 @@ pub(super) async fn audit_data(
               || row.event.starts_with("book_") || row.event.starts_with("bookshelf_") || row.event=="commented_on" || row.event=="permissions_update"
         }));
     }
-    let types = ActivityType::all();
+    let mut types = ActivityType::all().to_vec();
+    if github_refusals {
+        types.push(ActivityType::AUTH_LOGIN_REFUSED);
+    }
     let urls: serde_json::Map<_, _> = types
         .iter()
         .map(|event| {

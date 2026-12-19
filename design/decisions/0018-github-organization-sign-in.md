@@ -69,7 +69,7 @@ Startup validation fails closed. OxShelf refuses to start when any of these is w
   error.
 - **`GITHUB_LOGIN_ONLY=true`** requires `AUTH_METHOD=standard`, an active GitHub driver, no other active
   social driver, and a valid `APP_KEY`, which the sign-in code (§7) needs.
-- **`GITHUB_ORG_RECHECK_MINUTES`** must be an integer from 5 to 10080 (one week).
+- **`GITHUB_ORG_RECHECK_MINUTES`** must be decimal digits for a number from 5 to 10080 (one week).
 
 `GITHUB_LOGIN_ONLY` without `GITHUB_ALLOWED_ORGS` is allowed. Only accounts that already linked GitHub can
 then sign in, plus anyone at all when `GITHUB_AUTO_REGISTER=true`. OxShelf logs a startup warning for that
@@ -135,11 +135,14 @@ guess the cause. An incomplete search never gives a definitive `not_member`.
 **What a refusal does.**
 
 - It flashes the message and redirects to `/login`. The flashed error stops auto-initiation, so a refusal
-  can't loop through GitHub.
+  can't loop through GitHub. A signed-in member who was linking GitHub goes back to "My account" instead,
+  where the message shows.
 - It records an `auth_login_refused` activity in the audit log, with the detail
   `github; (<github user id>) <github login>; <reason>`. The actor is the OxShelf account linked to that
   GitHub user if there is one, and the guest user otherwise. This activity type is OxShelf's own, not
-  BookStack's.
+  BookStack's. It is audit-only: anyone with a GitHub account can cause one, so it reaches no webhook or
+  activity listener, and `ActivityType::all()` (BookStack's catalog, used for webhook events) leaves it
+  out. The audit log's event filter lists it when an organization list is set.
 - It logs one `warn` line with the same fields.
 - It changes nothing else. It doesn't end the person's other sessions or revoke their API tokens, because
   the cause may be a GitHub outage.
@@ -154,9 +157,9 @@ guess the cause. An incomplete search never gives a definitive `not_member`.
   `GET https://api.github.com/user/emails?per_page=100`, under its own 10-second deadline.
   - The answer must be a JSON array of objects. Typed parsing applies, as in §3.
   - Exactly one entry may have `primary: true`, and it must have `verified: true` and an `email` that is a
-    non-empty string of at most 191 characters containing `@`.
-  - No primary entry, more than one, an unverified primary, a failed request, or exactly 100 entries
-    refuses the registration. Exactly 100 entries means the list may continue on another page, and GitHub's
+    non-empty string of at most 191 characters containing `@`, with no surrounding whitespace.
+  - No primary entry, more than one, an unverified primary, a failed request, or 100 entries (the page
+    size, so in practice exactly 100) refuses the registration. A full page means the list may continue on another page, and GitHub's
     `Link` header isn't visible through the transport.
   - The driver's own `email` field must be absent, or equal to that address ignoring ASCII case. Otherwise
     the registration is refused, because the two lookups disagree.
@@ -165,8 +168,8 @@ guess the cause. An incomplete search never gives a definitive `not_member`.
   already rejects an existing email. The old refusal for a missing verified signal no longer applies to
   GitHub when the list is set. `GITHUB_AUTO_CONFIRM_EMAIL=true` can confirm the address.
 - **An existing account with that email** that hasn't linked GitHub is refused as today
-  (`error_user_exists_different_creds`). Its owner signs in with a sign-in code (§7) and links GitHub on
-  "My account".
+  (`error_user_exists_different_creds`). Its owner signs in another way and links GitHub on "My
+  account": with a password, or in GitHub-only mode with a sign-in code (§7).
 - **New accounts get the default registration role**, as today. MFA and role enforcement work through
   `LoginService::login` exactly as for every other social sign-in.
 - **Without the list, behaviour is unchanged**, including the `registration-restrict` refusal for GitHub.
@@ -240,7 +243,8 @@ metadata routes, and the pending-MFA resolver. The rules:
 
 An ended session behaves like any expired one: the person signs in again, and the check runs again. With
 auto-initiation that is a redirect through GitHub. A pending MFA login whose evidence has expired is
-cleared.
+cleared. In GitHub-only mode, with or without a list, so is a pending login started by any method other
+than GitHub or a sign-in code, such as a password login begun before the mode was turned on.
 
 **Limits.** A removed member keeps browser access until the earlier of the idle timeout and the re-check
 time. **API tokens and MCP grants aren't sessions.** They keep working until the operator removes them. The
