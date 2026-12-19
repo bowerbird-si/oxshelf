@@ -213,7 +213,8 @@ read-only. Change the file and run the mirror again.":
 - in the MCP server, as a tool error.
 
 Comments, favourites, watches, permissions, the book's own settings, deleting the whole book, and the
-recycle bin keep working.
+recycle bin keep working. You can also copy a mirrored page or chapter into an ordinary book: the copy is
+ordinary, editable content.
 
 ### Permissions
 
@@ -256,6 +257,7 @@ same as JSON for scripts.
 | --- | --- | --- |
 | 0 | Done: applied, unchanged, previewed or detached. Unresolved links do not change the code. | Read the report for unresolved links. |
 | 1 | The run failed: a file, database or I/O error, a refused page, or a preview that could not be written. Nothing was saved. | Fix what the message names, then run again. |
+| 1 | The run could not get the write lock in time: after 15 seconds on MariaDB and MySQL, about 20 seconds on SQLite. The message says `timed out acquiring the OxShelf domain lock` on MariaDB and MySQL, `database is locked` on SQLite. PostgreSQL waits until the lock is free. Nothing was saved. | Run again; a timer's next run does this for you. |
 | 2 | A usage error: unknown book, bad option, a different `--id-key`. Nothing was saved. | Correct the command. |
 | 3 | The run finished and anything it changed is saved, but the report could not be written. | Find out why the output failed, for example a full disk or a closed pipe. The book is current; the next run reports what changed since. |
 
@@ -336,8 +338,12 @@ How it works:
 - A run over an unchanged checkout writes nothing, so a short interval costs only the read.
 - The JSON report lands in the journal. Watch it for unresolved links and for the restricted-removal
   refusal.
-- Runs take the same lock as every other write. Schedule the first run of a large folder when few people
-  are editing: it holds the lock until it finishes.
+- Runs take the same lock as other writes. Schedule the first run of a large folder when few people are
+  editing: it holds the lock until it finishes, and other writes wait for it. A run that cannot get the lock
+  in time exits 1 (see [The report](#the-report)). On PostgreSQL and MariaDB, the `bookstack:clear-activity`,
+  `bookstack:clear-views` and `bookstack:clear-revisions` commands do not take this lock
+  ([#59](https://github.com/bowerbird-si/oxshelf/issues/59)): don't run them while a mirror run is in
+  progress.
 
 ## Limits
 
@@ -356,23 +362,32 @@ How it works:
 
 Exceeding a limit stops the run before it writes anything.
 
-The sanitizer can also refuse a page. The run then stops with exit code 1, saves nothing, and names the
-file with one of two reasons:
+The sanitizer can also refuse a page. The run then stops with exit code 1, saves nothing, and names each
+refused file with its reason:
 
-- part of the page is too large or too deeply nested to sanitize, even after splitting: split long
-  tables, lists or raw HTML blocks into smaller ones;
-- the sanitizer could not produce a stable version of the page: close any unclosed tags, fix misnested
-  ones, and split very long text, tables or raw HTML blocks.
+- the page is too large for the sanitizer. The message gives its size in bytes and, approximately, in
+  HTML nodes, with the limits: 1 MiB and 8,192 nodes. A page within both can still meet another of the
+  sanitizer's limits, such as nesting depth, and the message then says so;
+- the sanitizer could not produce a stable version of the page: close any unclosed tags, fix misnested ones,
+  and split very long text, tables or raw HTML blocks.
 
-The sanitizer handles at most 1 MiB and 8,192 HTML nodes at a time. A larger page is sanitized in parts:
-whole blocks, and the rows or items of a long table or list. Each part is measured as the sanitizer
-writes it, so a non-breaking space counts six bytes (`&nbsp;`). A single block that is still too large,
-such as one very long paragraph or code block, is refused. A page sanitized in parts is stored only if it
-reads back exactly as it was stored.
+The sanitizer works on a whole page at once and refuses a page over its limits, as OxShelf 0.3 does, in the
+editor and the API as well as in the mirror. On a page with a task list, the sanitizer measures the HTML after
+an internal rewrite in which a non-breaking space takes six bytes (`&nbsp;`) instead of two; if that alone
+takes the page over 1 MiB, the message reports another limit. Large tables reach the node limit long before 1
+MiB: every row, cell and run of text is a node. One refused page stops the whole run, so run `--dry-run`
+first: it lists every page over the limits, each with its size, in one pass. Larger pages are tracked in
+[#58](https://github.com/bowerbird-si/oxshelf/issues/58).
 
-Large pages work but open slowly. In the test suite, a 1 MB file with 267 tables and 5,733 table rows
-becomes 1.2 MB of HTML, and Chromium needs about 1.6 seconds after the server's response to lay it out.
-Splitting such a file into several pages keeps each one quick.
+A page that is already stored can still be over the limits, for example after renaming another page rewrote
+the links in it. OxShelf then shows it in parts: the text stays in order, but a block split in two loses its
+formatting after the split. Opening such a page in the editor can fail, as in 0.3
+([#61](https://github.com/bowerbird-si/oxshelf/issues/61)).
+
+In raw HTML, a `<pre>` block that starts with a blank line is stored with it, but the reader can show the
+block without that line: HTML drops a line break that comes straight after `<pre>`, and the reader does not
+yet write it back ([#60](https://github.com/bowerbird-si/oxshelf/issues/60)). Fenced code blocks are not
+affected.
 
 Markdown passes raw HTML through, so a placeholder such as `<name>` written outside backticks reaches the
 page as an unknown HTML tag. The sanitizer removes the tag, and the page shows the sentence without the

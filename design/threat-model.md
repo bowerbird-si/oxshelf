@@ -515,18 +515,9 @@ This document describes the security boundaries, threats, and mitigations for `o
     `laravel-rust-yaml-core` with its alias, depth and size limits; front matter must also pass
     `validate_frontmatter` (16 KiB, eight levels).
   - Bodies always pass the wiki HTML purifier, whatever the content filtering setting; input over its
-    per-call limits is purified in whole top-level blocks on every read and write path, and a single block
-    over the limits is purified in batches of its children inside a copy of its own start tags (eight
-    levels at most), keeping only output whose wrapper path survived; generated IDs are restricted to the
-    purifier's ID alphabet. Input that html5ever parses without repairs comes out byte-identical to one
-    purifier pass, IDs included. Input it repairs comes out as complete purifier pieces joined only inside
-    purifier-produced start tags, with IDs unique across the page, and is sanitized again in batches until
-    the bytes stop changing (at most three more passes); it is then accepted only when the joined bytes,
-    parsed once in the reader's context, give the same tree as the accepted pieces, and refused otherwise.
-    Every batched page is also stored only when the read preparation returns exactly the bytes about to be
-    stored, so a join cannot change between write and read.
-    Whether the whole page is inside the purifier's policy is not checked separately: the purifier has no
-    validate-only entry point yet, and copying its private policy would drift (ADR 0017, section 6).
+    per-call limits is refused, as in 0.3, and the run fails naming the file; generated IDs are restricted to
+    the purifier's ID alphabet. Every page is sanitized in one purifier call, so the stored page is purifier
+    output as a whole (ADR 0017, section 6).
   - Fragments resolve only against IDs that survive purification, so no link points at an anchor the
     stored page lacks.
   - Identity keys are namespaced (`id:`, `path:`, `chapter:`, `folder:`), duplicates fail the run, exact

@@ -627,12 +627,9 @@ a Git checkout updated on a timer, then the mirror).
   again.
 - **Safety:** the walk opens every folder and file relative to its parent's handle without following
   symbolic links, enforces entry, size and depth limits, and runs no command. Front matter and link
-  handling have fuzz targets (T40). Pages over the purifier's per-call limits are sanitized in whole
-  top-level blocks, and a single oversized table or list in batches of its rows or items, on every read and
-  write path: byte-identical to one purifier pass when the HTML parses without repairs, otherwise purifier
-  pieces joined inside purifier start tags, sanitized again until stable, and accepted only when the joined
-  bytes parse to the tree the pieces describe. Every batched page is stored only when reading it back
-  returns the same bytes; pages within the limits take the 0.3.1 path (ADR 0017, section 6).
+  handling have fuzz targets (T40). A page over the purifier's per-call limits is refused, as in 0.3,
+  and a run names every such page with its size; pages are stored as 0.3.1 stores them, apart from the
+  blank-line fix (ADR 0017, section 6).
 - **Report:** `--dry-run` prints the plan and writes nothing; every run reports created, updated, moved,
   removed and unchanged entries and the unresolved links (up to 10,000 of each kind, then a count); exit
   codes are 0 done, 1 failed with nothing saved, 2 usage error, 3 finished (anything changed is saved) but

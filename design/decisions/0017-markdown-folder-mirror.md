@@ -164,78 +164,49 @@ The folder becomes one book, so every relative link between its files can resolv
 - The body is rendered by the same Markdown dialect as OxShelf's Markdown editor (CommonMark, tables, task
   lists, strikethrough, raw HTML), then transformed (sections 7 and 8), then sanitized by the wiki HTML
   purifier. The purifier always runs for mirrored pages, whatever the content filtering setting.
-- The purifier limits one call to 1 MiB and 8,192 nodes. `purify_wiki` gains one bounded, whole-block mode:
-  input over either limit is split into whole top-level nodes, purified in batches within the limits, and
-  joined. Publication and every later preparation (reader, heading discovery, wikilink decoration, REST,
-  MCP, exports) use it, so a page that publishes also reads and exports. A single top-level node over the
-  limits is split one level further, up to eight levels: its children are purified in batches inside a
-  copy of its own start tags (`<table><tbody>` for rows, `<ul>` for items), each batch's output must keep
-  that wrapper path, and the pieces are joined inside the start tags the purifier produced. A large table
-  or list therefore publishes; only a node that cannot be split (one paragraph or code block over the
-  limits) fails, which for a mirrored page is a run error naming the file. Without this, one long table
-  in one file would stop every run.
-- What batching guarantees. Pages within the limits use one purifier call, unchanged. Over the limits:
-  - when html5ever parses the input without repairs, the batched output is byte-identical to one purifier
-    pass, IDs included: the first occurrence of an ID is kept across batches, as one pass keeps it;
-  - when html5ever has to repair the input (an unknown tag the author never closes, a table without
-    `<tbody>`), the output cannot equal one pass by construction, because html5ever and the purifier repair
-    markup differently. Then every piece is complete purifier output, purified inside the same chain of
-    parent elements whose start tags the purifier produced; IDs stay unique; the assembled page is
-    sanitized again in batches until the bytes no longer change (at most three more passes); and the
-    assembled bytes, parsed once in the reader's context, must give the same tree as the accepted pieces
-    under their wrappers: the same elements and namespaces, the same attributes with the same decoded
-    values, the same text, in the same order. A page that fails either check is refused, and the error
-    names the file.
-  The tree comparison proves that joining the pieces changes nothing a browser builds from them: no node
-  moves to another parent, changes namespace or gains an attribute. It does not prove that the page as a
-  whole is inside the purifier's policy. That rests on every piece being purifier output; a whole-page check
-  needs a validate-only entry point, which `laravel-rust-purifier` 0.3 does not offer (its element,
-  attribute and scheme rules are private, and a hand-copied list would drift). It costs one more parse of
-  the page for pages that were both repaired and split, and another when a recheck changed the bytes.
-  Two alternatives were rejected. Refusing all repaired input: ordinary Markdown trips it (a placeholder
-  written as `<name>` in a list item). A byte round trip (parse the page whole, serialize it, compare):
-  it refuses harmless spelling differences, and a structural version of it accepts a repair the first
-  parse made.
-- Rechecks may change serialization, never the tree. The batched passes after a repaired join may change
-  how the page is spelled (`<br>` or `<br />`, for example), and nothing else. Once the bytes settle, the
-  final bytes are parsed in the reader's context and compared with the tree verified at the join, and a page
-  whose final bytes give another tree is refused. That comparison enforces the rule; it is not assumed from
-  the purifier's behaviour.
-- What a page over the limits must pass before it is stored: for input that html5ever repaired, the tree
-  comparison above; for every batched page, the read check: the read preparation, applied to the bytes
-  about to be stored, must return exactly those bytes. A page that fails either check is refused, and the
-  error names the file. The read check makes the batched write path enforce its own property instead of
-  relying on a list of cases: a join that only changes on the next read (two text pieces that merge into
-  one block over the limits once a comment between them is removed, for example) is refused at write.
-  It costs one more batched pass, on batched pages only. Writes and reads enter the sanitizer separately:
-  saving goes through `ContentOptions::prepare`, which applies the read check; displaying, exporting and
-  comparing go through `ContentOptions::sanitize_for_read` and `prepare_for_read`, which never do, so the
-  check cannot recurse and a read never refuses a page because of it.
-- Pages within the limits take the 0.3.1 path: one purifier call, no extra check, the same bytes as 0.3.1.
-  The single difference is the line-feed fix below.
+- The purifier sanitizes a page in one call and limits that call: 1 MiB, 8,192 nodes, and further limits on
+  tokens, attributes, nesting depth and output size. A page over any of them is refused, as in 0.3, on every
+  write path. For a mirrored page that is a run error naming the file, its size in bytes, its approximate node
+  count and the two limits; the node count is approximate because the purifier keeps its own count private and
+  the mirror parses the page itself. The planner gathers every file's errors before it stops, so one
+  `--dry-run` lists every such page. In transport mode (below) the purifier receives the HTML as the transport
+  rewrite serializes it, where a non-breaking space is `&nbsp;`, six bytes instead of two; the mirror reports
+  the bytes it generated, so a page refused only for that reason is reported as meeting another limit. Tests
+  cover both sides of the real boundaries (8,188 and 8,189 nodes, 1,048,576 and 1,048,577 bytes) and pages
+  inside both that meet another limit.
+- Sanitizing large pages in parts was built and reviewed for this release and left out of it: four review
+  rounds found faults in how the parts were joined, the last two after the design had been tightened. Package
+  issue [#58](https://github.com/bowerbird-si/oxshelf/issues/58) tracks it, with the requirements those rounds
+  produced, for its own design and review.
+- Writes and reads enter the sanitizer separately. Saving goes through `ContentOptions::prepare`; displaying,
+  exporting and comparing go through `ContentOptions::sanitize_for_read` and `prepare_for_read`, which never
+  write. A stored page can still be over the limits when it is read: link rewrites after a rename store
+  without a size check, as in 0.3, and the serialization the purifier measures can be longer than the stored
+  bytes. `prepare_for_read` (the page view, page includes, exports, headings and the knowledge graph) then
+  sanitizes the page in parts with the splitter 0.3 uses for large include sources: the text stays in order,
+  but a block split between two parts loses its formatting after the split. If that fails too, it returns the
+  notice "Page content could not be sanitized for display." 0.3 showed an error on these paths.
+  `sanitize_for_read` (the editor, the revision list) refuses the page, as 0.3 does. Tests pin each case;
+  package issue [#61](https://github.com/bowerbird-si/oxshelf/issues/61) tracks it.
+- Pages are stored as 0.3.1 stores them, with one exception: the line-feed fix below.
 - Transport and ordinary spelling. Pages with a checkbox, a diagram or a `data-oxshelf-` attribute are
   sanitized in transport mode, which writes void elements without a slash (`<br>`); other pages get the
   purifier's own form (`<br />`). The mode is chosen from the HTML before sanitizing, so when sanitizing
   removes the last marker, or entity decoding creates one, the write and later reads can spell the page
   differently. The tree is the same. This is 0.3.1 behaviour and stays: sanitizing once more in the new
-  mode was tried and withdrawn, because the extra pass escaped oversized blocks twice on read and refused a
-  page that 0.3.1 accepts. A batched page in that situation fails the read check and is refused. A fix
-  that switches modes in neither direction is tracked as package issue #57.
-- Transport mode puts back the line feed that every HTML parse drops at the start of `<pre>` and
-  `<listing>`, so blank lines at the start of a code block survive writing and reading, on pages of any
-  size.
+  mode was tried and withdrawn, because it changed what 0.3.1 accepts and how it reads. A fix that
+  switches modes in neither direction is tracked as package issue #57.
+- Transport mode puts back the line feed that HTML parsing drops straight after `<pre>` and `<listing>`, so
+  blank lines at the start of a code block survive saving, on pages of any size: the stored HTML and the HTML
+  that REST and MCP return keep them. Display paths that parse and serialize the page again (the reader's
+  heading projection, the knowledge graph, page includes) drop the first one because they do not write it
+  back. That is 0.3 behaviour, tracked as [#60](https://github.com/bowerbird-si/oxshelf/issues/60). The
+  mirror's own serializations put it back.
 - Pages stored by 0.3.1, each case with a test:
   - line feeds: a stored page with a checkbox, diagram or `data-oxshelf-` attribute reads with the same
     text and tree; blank lines that a 0.3.1 save had already dropped stay lost, and a single line feed
     that the parser ignores may not be spelled out again;
   - spelling: as in 0.3.1.
-- The limits apply to each block as serialized for the purifier, not to the author's bytes: `&nbsp;` counts
-  six bytes, and the U+FEFF guard below may add one. A block over them that cannot be split (one
-  paragraph, one code block, one run of text) is refused. These are limits, documented in the guide, with
-  tests on both sides.
-- A U+FEFF that could reach the start of a later batch is protected by a leading space that the purifier
-  keeps and the join removes. A text piece of exactly 1 MiB carries its leading U+FEFF characters outside
-  the purifier call instead.
 - Mirrored pages are stored as HTML pages: the page's `markdown` column stays empty, so every read path sees
   the same rewritten links and heading IDs. Consequences, documented in the guide:
   - REST and MCP page reads return the HTML and an empty `markdown` field;
@@ -315,7 +286,9 @@ segment is percent-decoded once.
   - a claimed book: new pages and chapters, moves and copies into it, and assigning a sort rule;
   - sort operations that would reorder mirrored items.
 - Still allowed: comments, favourites, watches, entity permissions, the book's own settings, deleting the
-  whole book (its cascade does not stop at mirrored pages), and recycle-bin restore and purge.
+  whole book (its cascade does not stop at mirrored pages), and recycle-bin restore and purge. Copying a
+  mirrored page or chapter into an ordinary container is allowed too: the source does not change, and the
+  copy is ordinary, editable content.
 - Only the mirror can write, through a crate-private flag on its own repository handle; no public API can
   set it.
 - Web: the page shows "Mirrored from `<path>`" (a link when `--files-url` was given) and no edit, move or
@@ -337,6 +310,8 @@ has its own. It must never let a restriction lapse silently:
   another folder takes the permissions of its new place, like a page moved in the web UI; that follows the
   author's change.
 - New chapters and pages inherit from where they are created, as any new content does.
+- Every page and chapter a run creates, changes, moves or removes passes the ordinary permission checks for
+  `--user`, also when only its source path changes.
 - Fail closed: a run that would remove a chapter or page that has its own entity permissions stops before
   writing, names each one, and exits 1, unless `--allow-restricted-removal` is given. This catches a
   restricted folder that was renamed beyond recognition or removed: when it comes back, its new chapter
@@ -361,8 +336,17 @@ has its own. It must never let a restriction lapse silently:
   bin (children moved first, empty chapters last), references are refreshed for every page whose outgoing
   links changed once all targets are published, and the transaction commits. An empty plan commits
   nothing. Any failure rolls the whole run back and exits 1: there is no partial state.
-- The domain lock serialises runs, `mirror:detach`, book deletion and every other write. A large first run
-  holds it for its duration; the guide says to schedule first runs of large folders when writers are quiet.
+- The domain lock serialises runs, `mirror:detach`, book deletion and every other write, with one exception
+  carried over from 0.3: on PostgreSQL and MariaDB, `bookstack:clear-activity`, `bookstack:clear-views` and
+  `bookstack:clear-revisions` delete rows without it
+  ([#59](https://github.com/bowerbird-si/oxshelf/issues/59)). A large first run holds the lock for its
+  duration; the guide says to schedule first runs of large folders when writers are quiet.
+- A run waits for the lock as other writers do. MariaDB and MySQL give up after 15 seconds and SQLite after
+  about 20; PostgreSQL waits until the lock is free. A run that gives up exits 1 with nothing saved, and a
+  test pins that.
+- Maintenance commands treat a mirrored book like any other: `bookstack:clear-revisions` deletes its
+  history, `bookstack:update-url` rewrites stored URLs (the next run puts mirrored pages back, section 3), and
+  `bookstack:cleanup-images` removes images that no page or revision uses.
 - The report, as text or `--json`, lists pages and chapters created, updated, moved, removed and unchanged;
   links rewritten to pages and to files URLs; unresolved links (file, link as written, kind) and warnings
   (skipped entries, unknown status values, dropped queries), up to 10,000 of each with a count of the

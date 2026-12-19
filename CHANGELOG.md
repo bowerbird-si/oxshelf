@@ -16,16 +16,18 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 - **Markdown folder mirror:** `oxshelf mirror:markdown <folder> --book=<slug>` makes a book match a local
   folder of Markdown files, one way: first-level folders become chapters, deeper folders become folder pages
   with sub-pages, YAML front matter sets names, tags, workflow status and front matter, and relative links and
-  GitHub-style heading anchors resolve to the mirrored pages. A page keeps its ID, and so its comments and
-  its own permissions, when its file is renamed or moved and either has an `id` in its front matter or keeps exactly
-  the same content, provided no other unmatched file or page has that content; a chapter keeps its ID when its
-  folder is renamed and more than half of the new folder's files that the mirror recognises from earlier runs
-  came from the old folder, provided no other new folder does the same. A run over unchanged files writes
-  nothing; every run reports what changed and the links it could not resolve, applies in one transaction or
-  not at all, and exits with 3 when the run finished and anything it changed is saved, but its report could
-  not be written. `--dry-run` previews a run, `mirror:detach` makes the book editable again. Mirrored pages
-  and chapters are read-only in the web UI, the REST API (HTTP 409) and the MCP server. See
-  [Markdown folder mirror](docs/markdown-mirror.md).
+  GitHub-style heading anchors resolve to the mirrored pages. A page keeps its ID, and so its comments and its
+  own permissions, when its file is renamed or moved and either has an `id` in its front matter or keeps
+  exactly the same content, provided no other unmatched file or page has that content; a chapter keeps its ID
+  when its folder is renamed and more than half of the new folder's files that the mirror recognises from
+  earlier runs came from the old folder, provided no other new folder does the same. A run over unchanged
+  files writes nothing; every run reports what changed and the links it could not resolve, applies in one
+  transaction or not at all, and exits with 3 when the run finished and anything it changed is saved, but its
+  report could not be written. `--dry-run` previews a run, `mirror:detach` makes the book editable again. A
+  page over the HTML sanitizer's limits (1 MiB or 8,192 HTML nodes, as for any page) stops the run;
+  `--dry-run` lists every such page with its size first. Larger pages are tracked in
+  [#58](https://github.com/bowerbird-si/oxshelf/issues/58). Mirrored pages and chapters are read-only in the
+  web UI, the REST API (HTTP 409) and the MCP server. See [Markdown folder mirror](docs/markdown-mirror.md).
 - Added the `oxshelf_mirrors` and `oxshelf_mirror_entries` tables (additive migration
   `2026_12_19_000001_create_markdown_mirror_tables`), copied and verified by `oxshelf migrate-db`.
 - Added the `mirror_front_matter` and `mirror_document` fuzz targets with committed
@@ -33,16 +35,11 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ### Fixed
 
-- Pages over the HTML sanitizer’s per-call limits (1 MiB, 8,192 nodes) now publish, read and export. They are
-  sanitized in batches of whole blocks, and a single table or list over the limits is split into its rows or
-  items. Pages within the limits are sanitized as before, apart from the blank-line fix below. A page over the
-  limits is stored only when it reads back exactly as stored, and a page whose HTML needed repairs also only
-  when the joined batches parse to the same structure as their sanitized parts; otherwise the save is refused.
-  The limits apply to each block as the sanitizer serializes it (`&nbsp;` counts six bytes), and a block over
-  them that cannot be split, such as one paragraph or code block, is still refused.
 - Pages with checkboxes, diagrams or `data-oxshelf-` attributes no longer lose blank lines at the start of a
-  code block (`<pre>` or `<listing>`) when they are saved or read. Pages that 0.3.1 stored read back with the
-  same text; blank lines lost before the upgrade do not come back.
+  code block (`<pre>` or `<listing>`) when they are saved. Pages that 0.3.1 stored read back with the same
+  text; blank lines lost before the upgrade do not come back. The reader and the API's rendered HTML can still
+  drop the first blank line of a code block, as before
+  ([#60](https://github.com/bowerbird-si/oxshelf/issues/60)).
 
 ### Migration from 0.3
 
