@@ -329,6 +329,10 @@ Large pages work but open slowly. In the test suite, a 1 MB file with 267 tables
 becomes 1.2 MB of HTML, and Chromium needs about 1.6 seconds after the server's response to lay it out.
 Splitting such a file into several pages keeps each one quick.
 
+Markdown passes raw HTML through, so a placeholder such as `<name>` written outside backticks reaches the
+page as an unknown HTML tag. The sanitizer removes the tag, and the page shows the sentence without the
+placeholder, as GitHub does. Put such placeholders in backticks.
+
 ## What is stored
 
 Mirrored pages are stored as HTML pages; the Markdown source stays in the folder. As a result:
