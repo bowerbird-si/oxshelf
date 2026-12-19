@@ -200,6 +200,16 @@ With `GITHUB_LOGIN_ONLY=true`:
 - **Email confirmation routes** stay open. They confirm an address and never sign anyone in.
 - **Passwords become inert.** Passwords already on accounts stay in the database, but no route accepts a
   password for sign-in. Turning the mode off makes them usable again.
+- **No default credentials.** A fresh OxShelf install seeds its administrator with an unusable placeholder
+  password (`!`). A database migrated from BookStack may still hold BookStack's seeded `admin@admin.com`
+  with its well-known default password, `password`. That password is inert in this mode, but turning the
+  mode off would make it live. So in GitHub-only mode, startup checks that account. When it still accepts
+  the default password, OxShelf refuses to start and names the fixes: `bookstack:create-admin --initial`,
+  which takes over the seeded account, or deleting the account.
+- **First run.** The operator issues a sign-in code for the seeded administrator, signs in, links their
+  own GitHub account on "My account" (the membership check applies), and updates the account's name and
+  email. Members who sign in later get the default registration role. The operator documentation walks
+  through this.
 
 ### 6. Session evidence and the re-check
 
@@ -240,16 +250,29 @@ OxShelf delete the user, or remove their roles, API tokens and MCP connections.
 ### 7. The way back in: `oxshelf:sign-in-code`
 
 `oxshelf:sign-in-code --id=<id>|--email=<email>` prints a one-time code that is valid for 15 minutes, and
-the page to enter it on, `<APP_URL>/login/code`. The operator can use it in every mode, and it doesn't
-depend on GitHub. The code never appears in a URL, so it can't reach proxy access logs, `Referer` headers,
-browser history, link previewers, or the Inertia page URL.
+the page to enter it on, `<APP_URL>/login/code`. It doesn't depend on GitHub. The code never appears in a
+URL, so it can't reach proxy access logs, `Referer` headers, browser history, link previewers, or the
+Inertia page URL.
 
-- **The code** is base64url (no padding) of: version byte `1`, user ID (u32), expiry (u64 Unix seconds),
-  the user's current security epoch (u64), a 16-byte random nonce, and an HMAC-SHA256 tag over all of
-  those. The key is `HKDF-SHA256(APP_KEY, info = "oxshelf sign-in-code v1")`. The command fails without
-  `APP_KEY`. Nothing is stored.
-- **`GET /login/code`** renders a form. **`POST /login/code`** needs CSRF, is throttled under its own scope
-  `sign-in-code`, and:
+**Only in GitHub-only mode.** `GET` and `POST /login/code` answer `404` unless `GITHUB_LOGIN_ONLY=true`, and
+the command refuses to issue a code otherwise. Outside that mode the password form is the way in, so the
+route would only add surface.
+
+- **The code** is base64url (no padding) of 69 bytes, which prints as 92 characters:
+  - version byte `1`;
+  - user ID (u32);
+  - expiry (u64 Unix seconds);
+  - the user's current security epoch (u64);
+  - a 16-byte random nonce;
+  - the full 32-byte HMAC-SHA256 tag over all of those.
+
+  The key is `HKDF-SHA256(APP_KEY, info = "oxshelf sign-in-code v1")`. Nothing is stored. The code is meant
+  to be pasted, not typed, and the tag isn't truncated. Forging one means guessing a 256-bit tag under a
+  key derived from `APP_KEY`, which no throttle needs to make infeasible. The command fails without
+  `APP_KEY`.
+- **`GET /login/code`** renders a form. **`POST /login/code`** needs CSRF and goes through the auth throttle
+  under its own scope, `sign-in-code`: at most 30 attempts per client per minute. That limits noise, not
+  guessing. It then:
   1. decodes the code strictly: exact length, known version, base64url without padding;
   2. checks the tag in constant time, then the expiry;
   3. opens the domain transaction and locks the account row, the same way `reset_user_mfa` does. It
@@ -283,7 +306,12 @@ The gate controls sign-in only. The operator documentation states what else a pr
 - guest access off (`app-public` unset): with it on, anonymous visitors get the guest role;
 - `STORAGE_TYPE=local_secure_restricted` (or equivalent private storage), so that image files aren't served
   outside the permission checks;
+- MCP off, or limited to roles that need it;
+- a default registration role without the "access API" and MCP permissions, because API tokens and MCP
+  grants outlive removal from the organization;
 - offboarding that removes API tokens and MCP connections as well as organization membership.
+
+The operator documentation has a "members-only reader" recipe that sets all of these together.
 
 ## Consequences
 

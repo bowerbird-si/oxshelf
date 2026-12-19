@@ -450,7 +450,10 @@ BookStack has no such feature. Without the new keys, GitHub sign-in behaves exac
   - `POST /login/code` (CSRF, throttle scope `sign-in-code`) verifies the code. Under the account lock, it
     checks the expiry again, compares the epoch and bumps it, then signs in through `LoginService` with the
     method `sign_in_code`. MFA applies.
-  - It works in every mode and skips the organization check.
+  - It exists only in GitHub-only mode: otherwise the route answers `404` and the command refuses. It skips the
+    organization check.
+  - Startup in GitHub-only mode refuses a BookStack-seeded `admin@admin.com` that still accepts the default
+    password `password`.
 
 ### LDAP and SAML2 (`M5c`)
 
