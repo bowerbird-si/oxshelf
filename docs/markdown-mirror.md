@@ -173,6 +173,12 @@ sequenceDiagram
 Flowcharts, sequence, state, Gantt, ER, timeline and `xychart-beta` diagrams are covered by the browser
 tests.
 
+A block that Mermaid cannot parse is shown as its source, in a code block, followed by the note "This
+diagram could not be drawn. Its source is shown instead." The mirror copies the block as written, so the
+fix belongs in the file. A common cause in sequence diagrams is a `;` inside message text, which Mermaid
+reads as the end of a statement; write it as `#59;`. To catch these before they reach the book, render
+your diagrams in the source repository's CI, for example with the Mermaid CLI.
+
 ## Read-only pages
 
 A mirrored page shows "Mirrored from `<path>`" (a link when `--files-url` is set) and no edit, move or
