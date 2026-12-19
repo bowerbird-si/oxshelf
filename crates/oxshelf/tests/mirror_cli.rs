@@ -165,7 +165,10 @@ async fn mirror_rejects_a_large_block_whose_wrapper_is_removed() -> Result<(), B
     let failure = invoke(root.path(), &["mirror:markdown", path, "--book=manual"])?;
     let stderr = String::from_utf8_lossy(&failure.stderr);
     assert_eq!(failure.status.code(), Some(1), "{stderr}");
-    assert!(stderr.contains("invalid.md"), "{stderr}");
+    assert!(
+        stderr.contains("invalid.md: part of this page is too large or too deeply nested for the HTML sanitizer, even after splitting; split long tables, lists or raw HTML blocks into smaller ones"),
+        "{stderr}"
+    );
     assert!(
         repo.list_visible_entities(&actor, oxshelf_core::models::EntityType::Page)
             .await?

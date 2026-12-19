@@ -81,6 +81,24 @@ pub enum RenderError {
     /// ~~~
     #[error("{0}: {1}")]
     Content(String, #[source] crate::DomainError),
+    /// One part of the page exceeded the sanitizer's resource limits.
+    ///
+    /// ~~~
+    /// let _ = oxshelf_core::mirror::render::RenderError::TooLarge("guide.md".into());
+    /// ~~~
+    #[error(
+        "{0}: part of this page is too large or too deeply nested for the HTML sanitizer, even after splitting; split long tables, lists or raw HTML blocks into smaller ones"
+    )]
+    TooLarge(String),
+    /// The page's raw HTML could not be sanitized reliably.
+    ///
+    /// ~~~
+    /// let _ = oxshelf_core::mirror::render::RenderError::Unsettled("guide.md".into());
+    /// ~~~
+    #[error(
+        "{0}: the raw HTML in this page is too malformed to sanitize reliably; close any unclosed tags and fix misnested ones"
+    )]
+    Unsettled(String),
     /// The sanitized result exceeded the page byte limit.
     ///
     /// ~~~
@@ -257,9 +275,19 @@ fn surviving_anchors(html: &str, candidates: AnchorCandidates) -> Anchors {
         .collect()
 }
 
+fn purification_error(file: &str, error: crate::DomainError) -> RenderError {
+    use crate::DomainError::Html;
+    use laravel_rust_purifier::PurifierError;
+
+    match error {
+        Html(PurifierError::ResourceLimit) => RenderError::TooLarge(file.into()),
+        Html(PurifierError::UnstableFragment) => RenderError::Unsettled(file.into()),
+        error => RenderError::Content(file.into(), error),
+    }
+}
+
 fn clean_html(file: &str, html: &str) -> Result<String, RenderError> {
-    let html =
-        crate::entities::purify_wiki(html).map_err(|error| RenderError::Content(file.into(), error))?;
+    let html = crate::entities::purify_wiki(html).map_err(|error| purification_error(file, error))?;
     if html.len() > MAX_HTML_BYTES {
         return Err(RenderError::HtmlLimit(file.into()));
     }
@@ -806,6 +834,32 @@ pub fn rewrite<'target>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn purification_resource_limit_names_the_file() {
+        let error = purification_error(
+            "guide.md",
+            laravel_rust_purifier::PurifierError::ResourceLimit.into(),
+        );
+        assert!(matches!(&error, RenderError::TooLarge(file) if file == "guide.md"));
+        assert_eq!(
+            error.to_string(),
+            "guide.md: part of this page is too large or too deeply nested for the HTML sanitizer, even after splitting; split long tables, lists or raw HTML blocks into smaller ones"
+        );
+    }
+
+    #[test]
+    fn unstable_fragment_names_the_file() {
+        let error = purification_error(
+            "guide.md",
+            laravel_rust_purifier::PurifierError::UnstableFragment.into(),
+        );
+        assert!(matches!(&error, RenderError::Unsettled(file) if file == "guide.md"));
+        assert_eq!(
+            error.to_string(),
+            "guide.md: the raw HTML in this page is too malformed to sanitize reliably; close any unclosed tags and fix misnested ones"
+        );
+    }
 
     #[test]
     fn reserves_raw_ids_and_preserves_a_removed_title() {
