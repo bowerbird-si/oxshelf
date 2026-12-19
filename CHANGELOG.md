@@ -25,7 +25,7 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
   transaction or not at all, and exits with 3 when the run finished and anything it changed is saved, but its
   report could not be written. `--dry-run` previews a run, `mirror:detach` makes the book editable again. A
   page over the HTML sanitizer's limits (1 MiB or 8,192 HTML nodes, as for any page) stops the run;
-  `--dry-run` lists every such page with its size first. Larger pages are tracked in
+  `--dry-run` lists such pages with their size first. Larger pages are tracked in
   [#58](https://github.com/bowerbird-si/oxshelf/issues/58). Mirrored pages and chapters are read-only in the
   web UI, the REST API (HTTP 409) and the MCP server. See [Markdown folder mirror](docs/markdown-mirror.md).
 - Added the `oxshelf_mirrors` and `oxshelf_mirror_entries` tables (additive migration

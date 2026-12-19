@@ -376,8 +376,10 @@ mirror and, when content filtering is on (the default), in the editor and the AP
 the sanitizer measures the HTML after an internal rewrite in which a non-breaking space takes six bytes
 (`&nbsp;`) instead of two; if that alone takes the page over 1 MiB, the message reports another limit. Large
 tables reach the node limit long before 1 MiB: every row, cell and run of text is a node. One refused page
-stops the whole run, so run `--dry-run` first: it lists every page over the limits, each with its size, in one
-pass. Larger pages are tracked in [#58](https://github.com/bowerbird-si/oxshelf/issues/58).
+stops the whole run, so run `--dry-run` first: it lists the pages over the limits, each with its size. A page
+that goes over only once its links are rewritten is listed after the others are fixed
+([#63](https://github.com/bowerbird-si/oxshelf/issues/63)). Larger pages are tracked in
+[#58](https://github.com/bowerbird-si/oxshelf/issues/58).
 
 A page that is already stored can still be over the limits, for example after renaming another page rewrote
 the links in it. As in 0.3, the reader cannot show such a page and shows an error instead. The REST API

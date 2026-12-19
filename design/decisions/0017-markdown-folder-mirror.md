@@ -165,20 +165,23 @@ The folder becomes one book, so every relative link between its files can resolv
   lists, strikethrough, raw HTML), then transformed (sections 7 and 8), then sanitized by the wiki HTML
   purifier. The purifier always runs for mirrored pages, whatever the content filtering setting. The mirror
   then saves the page through the ordinary save path, which sanitizes it again when content filtering is on
-  (the default). The second pass keeps the tree; when the first pass removed the last transport marker, it
-  can change how void elements are spelled (package issue #57).
+  (the default). Each pass sanitizes the whole page; when one removes the last transport marker, the next runs
+  in the other mode and can spell void elements differently (package issue #57).
 - The purifier sanitizes a page in one call and limits that call: 1 MiB, 8,192 nodes, and further limits on
   tokens, attributes, nesting depth and output size. A page over any of them is refused, as in 0.3, on every
   write path that sanitizes: the mirror always, other writes when content filtering is on (the default; with
   filtering off, OxShelf stores HTML as given, as 0.3 does). For a mirrored page that is a run error naming
   the file, its size in bytes, its approximate node count and the two limits; the node count is approximate
   because the purifier keeps its own count private and the mirror parses the page itself. The planner gathers
-  every file's errors before it stops, so one `--dry-run` lists every such page. In transport mode (below) the
-  purifier receives the HTML as the transport rewrite serializes it, where a non-breaking space is `&nbsp;`,
-  six bytes instead of two; the mirror reports the bytes it generated, so a page refused only for that reason
-  is reported as meeting another limit. Tests cover both sides of the real boundaries (8,188 and 8,189 nodes,
-  1,048,576 and 1,048,577 bytes) and pages inside both that meet another limit; the other limits are tested on
-  the refusing side only.
+  the errors of every file in a phase before it stops, so one `--dry-run` lists every page that is over the
+  limits as rendered; a page that goes over only when its links are rewritten, a later phase, is listed once
+  the earlier errors are fixed ([#63](https://github.com/bowerbird-si/oxshelf/issues/63)). In transport mode
+  (below) the purifier receives the HTML as the transport rewrite serializes it, where a non-breaking space is
+  `&nbsp;`, six bytes instead of two; the mirror reports the bytes it generated, so a page refused only for
+  that reason is reported as meeting another limit. The node limit counts parser nodes, three of them the
+  purifier's own, so a `<pre>` holding 8,188 line breaks is accepted and one holding 8,189 is refused. Tests
+  cover both sides of those boundaries (that `<pre>`, and 1,048,576 and 1,048,577 bytes) and pages inside both
+  that meet another limit; the other limits are tested on the refusing side only.
 - Sanitizing large pages in parts was built and reviewed for this release and left out of it: four review
   rounds found faults in how the parts were joined, the last two after the design had been tightened. Package
   issue [#58](https://github.com/bowerbird-si/oxshelf/issues/58) tracks it, with the requirements those rounds
@@ -187,12 +190,13 @@ The folder becomes one book, so every relative link between its files can resolv
   `ContentOptions::sanitize_for_read`, which never writes. A stored page can still be over the limits when it
   is read: link rewrites after a rename store without a size check, as in 0.3, and the serialization the
   purifier measures can be longer than the stored bytes. Such a page reads as in 0.3.2: the page view, its
-  headings, the knowledge graph, page includes and the HTML and plain-text exports return an error; the REST
-  page read returns it sanitized in parts with the splitter 0.3 uses for large include sources; the Markdown
-  export converts the stored HTML. Showing such pages in parts on every surface was built for this release and
-  left out of it, because no test showed the split output stable for every position the splitter can choose.
-  Package issue [#61](https://github.com/bowerbird-si/oxshelf/issues/61) tracks both the rewrite and the
-  display. Tests pin the 0.3.2 behaviour.
+  headings, page includes and the HTML and plain-text exports return an error (the knowledge graph's own view
+  reads link metadata and still answers); the REST page read returns it sanitized in parts with the splitter
+  0.3 uses for large include sources; the Markdown export converts the stored HTML. Showing such pages in
+  parts on every surface was built for this release and left out of it, because no test showed the split
+  output stable for every position the splitter can choose. Package issue
+  [#61](https://github.com/bowerbird-si/oxshelf/issues/61) tracks both the rewrite and the display. Tests pin
+  the 0.3.2 behaviour.
 - Pages are stored as 0.3.1 stores them, with one exception: the line-feed fix below.
 - Transport and ordinary spelling. Pages with a checkbox, a diagram or a `data-oxshelf-` attribute are
   sanitized in transport mode, which writes void elements without a slash (`<br>`); other pages get the
