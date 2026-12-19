@@ -2,11 +2,15 @@
 
 use crate::db::DbTx;
 
+/// GitHub organization pins and API response parsing.
+pub mod github_org;
 pub mod group_sync;
 pub mod ldap;
 pub mod mfa;
 pub mod oidc;
 pub mod saml2;
+/// Operator sign-in code encoding and verification.
+pub mod sign_in_code;
 pub mod social;
 
 use rand::distr::{Alphanumeric, SampleString};
@@ -455,7 +459,50 @@ impl<'a> LoginService<'a> {
             .await
     }
 
-    async fn login_candidate(
+    /// Performs a sign-in-code login bound to the committed epoch from redemption.
+    ///
+    /// A later security epoch invalidates this login even if it is committed before the
+    /// application has written the session.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository) -> Result<(), oxshelf_core::access::AccessError> {
+    /// use oxshelf_core::access::{LoginService, mfa::MfaSessionState};
+    /// let mut state = MfaSessionState::default();
+    /// let result = LoginService::new(repo)
+    ///     .login_with_sign_in_code(42, 1, &mut state, b"session key", 100).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn login_with_sign_in_code(
+        &self,
+        user_id: u32,
+        committed_epoch: u64,
+        state: &mut MfaSessionState,
+        session_key: &[u8],
+        now_unix: i64,
+    ) -> Result<LoginOutcome, AccessError> {
+        let user = self
+            .0
+            .external_session_candidate(user_id, None)
+            .await?
+            .filter(|user| user.security_epoch() == committed_epoch)
+            .ok_or(AccessError::PendingLoginMismatch)?;
+        self.login_candidate(user, "sign_in_code", state, session_key, now_unix)
+            .await
+    }
+
+    /// Applies confirmation and MFA gates to a candidate authenticated by the caller.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, user: oxshelf_core::auth::UserContext) -> Result<(), oxshelf_core::access::AccessError> {
+    /// use oxshelf_core::access::{LoginService, mfa::MfaSessionState};
+    /// let mut state = MfaSessionState::default();
+    /// let outcome = LoginService::new(repo)
+    ///     .login_candidate(user, "github", &mut state, b"session key", 100).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn login_candidate(
         &self,
         user: UserContext,
         method: &str,
@@ -522,11 +569,12 @@ impl<'a> LoginService<'a> {
         let Some(pending) = state.active_pending_login(now_unix).cloned() else {
             return Err(AccessError::PendingLoginMismatch);
         };
-        let user = self
-            .0
-            .session_candidate(user_id)
-            .await?
-            .ok_or(AccessError::PendingLoginMismatch)?;
+        let user = if matches!(pending.method.as_str(), "github" | "sign_in_code") {
+            self.0.external_session_candidate(user_id, None).await?
+        } else {
+            self.0.session_candidate(user_id).await?
+        }
+        .ok_or(AccessError::PendingLoginMismatch)?;
         let current_fp = user
             .session_fingerprint(session_key)
             .ok_or(AccessError::PendingLoginMismatch)?;

@@ -562,6 +562,16 @@ impl OxShelfConfig {
         let saml2 = Saml2Config::parse(get)?;
         let oidc = OidcConfig::parse(get)?;
         let social = SocialConfig::parse(get, &app_url)?;
+        if social.github_login_only() {
+            if auth_method != AuthMethod::Standard {
+                return Err(ConfigError::Invalid(
+                    "GITHUB_LOGIN_ONLY requires AUTH_METHOD=standard",
+                ));
+            }
+            if app_key.is_none() {
+                return Err(ConfigError::Invalid("APP_KEY is required for GITHUB_LOGIN_ONLY"));
+            }
+        }
         let otel = OtelConfig::parse(get)?;
         let embeddings = EmbeddingsConfig::parse(get)?;
         let iframe_sources = iframe_sources(get("ALLOWED_IFRAME_SOURCES"));
@@ -777,12 +787,13 @@ impl OxShelfConfig {
 
     /// Returns whether login auto-initiation is active (`LoginService::shouldAutoInitiate`).
     ///
-    /// Active only when `AUTH_AUTO_INITIATE=true`, no Socialite driver is active,
-    /// and `AUTH_METHOD` is `oidc` or `saml2`.
+    /// Requires `AUTH_AUTO_INITIATE=true` with GitHub-only mode, or OIDC/SAML2
+    /// with no active Socialite drivers.
     pub fn should_auto_initiate(&self) -> bool {
         self.auth_auto_initiate
-            && !self.social.has_active_drivers()
-            && matches!(self.auth_method, AuthMethod::Oidc | AuthMethod::Saml2)
+            && (self.social.github_login_only()
+                || (!self.social.has_active_drivers()
+                    && matches!(self.auth_method, AuthMethod::Oidc | AuthMethod::Saml2)))
     }
 
     /// Validated Laravel `APP_KEY`, if configured.

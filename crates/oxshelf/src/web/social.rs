@@ -227,6 +227,9 @@ async fn callback(req: &mut WebRequest<'_>, raw_driver: &str) -> Result<Response
         return Ok(req.redirect("/login"));
     };
 
+    if action == ACTION_REGISTER && req.app.config.social().github_login_only() {
+        return Err(missing());
+    }
     let normalized = normalize_driver(raw_driver);
     if req.query.get("error").is_some()
         && let Some(desc) = req.query.get("error_description")
@@ -291,7 +294,13 @@ async fn callback(req: &mut WebRequest<'_>, raw_driver: &str) -> Result<Response
             {
                 Ok(user) => user,
                 Err(err) => {
-                    log::warn!("Social OAuth2 callback failed for `{}`: {err}", driver.as_str());
+                    if driver == SocialDriver::Github
+                        && !req.app.config.social().github_allowed_orgs().is_empty()
+                    {
+                        log::warn!("GitHub OAuth2 callback failed");
+                    } else {
+                        log::warn!("Social OAuth2 callback failed for `{}`: {err}", driver.as_str());
+                    }
                     let msg = translate(
                         req,
                         "errors.social_login_bad_response",
@@ -346,8 +355,18 @@ async fn callback(req: &mut WebRequest<'_>, raw_driver: &str) -> Result<Response
         }
     };
 
+    let membership =
+        if driver == SocialDriver::Github && !req.app.config.social().github_allowed_orgs().is_empty() {
+            match github::membership(req.app, &social_user).await {
+                Ok(membership) => Some(membership),
+                Err(reason) => return refuse_github_login(req, &social_user, reason).await,
+            }
+        } else {
+            None
+        };
+
     match action.as_str() {
-        ACTION_LOGIN => handle_login_callback(req, driver, &social_user).await,
+        ACTION_LOGIN => handle_login_callback(req, driver, &social_user, membership).await,
         ACTION_REGISTER => {
             if signed_in_member(req).is_some() {
                 return Ok(req.redirect("/"));
@@ -357,16 +376,58 @@ async fn callback(req: &mut WebRequest<'_>, raw_driver: &str) -> Result<Response
                 req.flash("error", &msg);
                 return Ok(req.redirect("/login"));
             }
-            social_register_callback(req, driver, &social_user, false).await
+            social_register_callback(req, driver, &social_user, false, membership).await
         }
         _ => Ok(req.redirect("/")),
     }
+}
+
+async fn refuse_github_login(
+    req: &mut WebRequest<'_>,
+    user: &SocialUser,
+    reason: oxshelf_core::access::github_org::Refusal,
+) -> Result<Response> {
+    use oxshelf_core::access::github_org::Refusal;
+
+    let (reason, key) = match reason {
+        Refusal::Pending => ("pending", "auth.github_org_pending"),
+        Refusal::NotMember => ("not_member", "auth.github_org_not_member"),
+        _ => ("unverified", "auth.github_org_unverified"),
+    };
+    let id = user.raw.get("id").and_then(Value::as_u64);
+    let login: String = user
+        .nickname
+        .as_deref()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(39)
+        .collect();
+    let id_display = id.map_or_else(|| "unknown".to_owned(), |id| id.to_string());
+    let detail = format!("github; ({id_display}) {login}; {reason}");
+    log::warn!("{detail}");
+    let account = if id.is_some() {
+        SocialAccountRepo::new(&req.app.repo)
+            .find_by_driver_id("github", &id_display)
+            .await?
+    } else {
+        None
+    };
+    let actor_id = match account {
+        Some(account) => account.user_id,
+        None => req.app.repo.public_user().await?.id(),
+    };
+    req.app.repo.audit_github_login_refused(actor_id, &detail).await?;
+    let message = translate(req, key, &[]);
+    req.flash("error", &message);
+    Ok(req.redirect("/login"))
 }
 
 async fn handle_login_callback(
     req: &mut WebRequest<'_>,
     driver: SocialDriver,
     social_user: &SocialUser,
+    membership: Option<github::CheckedMembership>,
 ) -> Result<Response> {
     let social_repo = SocialAccountRepo::new(&req.app.repo);
     let existing = social_repo
@@ -378,18 +439,21 @@ async fn handle_login_callback(
     match (current_member, existing) {
         // Row 1: Not signed in + matching social_accounts row -> LoginService::login
         (None, Some(account)) => {
-            let candidate = req
-                .app
-                .repo
-                .session_candidate(account.user_id)
-                .await?
-                .ok_or_else(forbidden)?;
+            let repo = &req.app.repo;
+            let candidate = if driver == SocialDriver::Github
+                && (membership.is_some() || req.app.config.social().github_login_only())
+            {
+                repo.external_session_candidate(account.user_id, None).await?
+            } else {
+                repo.session_candidate(account.user_id).await?
+            }
+            .ok_or_else(forbidden)?;
             let old_fp = candidate
                 .session_fingerprint(req.session.csrf.as_bytes())
                 .ok_or(Failure::Internal)?;
             let outcome = LoginService::new(&req.app.repo)
-                .login(
-                    account.user_id,
+                .login_candidate(
+                    candidate,
                     driver.as_str(),
                     &mut req.session.mfa,
                     req.session.csrf.as_bytes(),
@@ -401,6 +465,7 @@ async fn handle_login_callback(
                     AccessError::Domain(domain) => Failure::from(domain),
                     _ => Failure::Internal,
                 })?;
+            req.session.auth_evidence = membership.map(|checked| checked.evidence(account.user_id));
             mfa::finish_login_outcome(req, outcome, &old_fp, None)
         }
         // Row 2: Signed in + no matching social_accounts row -> attach & redirect #social_accounts
@@ -435,7 +500,7 @@ async fn handle_login_callback(
         // Row 5: Not signed in + no matching row -> auto-register if enabled, else error
         (None, None) => {
             if req.app.config.social().driver(driver).auto_register {
-                return social_register_callback(req, driver, social_user, true).await;
+                return social_register_callback(req, driver, social_user, true, membership).await;
             }
             let mut message = translate(req, "errors.social_account_not_used", &[("socialAccount", title)]);
             let reg_enabled = req
@@ -445,7 +510,10 @@ async fn handle_login_callback(
                 .and_then(Value::as_bool)
                 == Some(true);
             let auth_method = req.app.config.auth_method();
-            if reg_enabled && !matches!(auth_method, AuthMethod::Ldap | AuthMethod::Saml2) {
+            if reg_enabled
+                && !req.app.config.social().github_login_only()
+                && !matches!(auth_method, AuthMethod::Ldap | AuthMethod::Saml2)
+            {
                 message.push_str(&translate(
                     req,
                     "errors.social_account_register_instructions",
@@ -463,6 +531,7 @@ async fn social_register_callback(
     driver: SocialDriver,
     social_user: &SocialUser,
     is_auto_register: bool,
+    membership: Option<github::CheckedMembership>,
 ) -> Result<Response> {
     if SocialAccountRepo::new(&req.app.repo)
         .find_by_driver_id(driver.as_str(), &social_user.id)
@@ -478,12 +547,23 @@ async fn social_register_callback(
         return Ok(req.redirect("/login"));
     }
 
-    let Some(email) = social_user
-        .email
-        .as_deref()
-        .map(str::trim)
-        .filter(|e| !e.is_empty())
-    else {
+    let github_email = if membership.is_some() {
+        let Some(email) = github::email(req.app, social_user).await else {
+            let message = translate(req, "auth.github_org_email_required", &[]);
+            req.flash("error", &message);
+            return Ok(req.redirect("/login"));
+        };
+        Some(email)
+    } else {
+        None
+    };
+    let Some(email) = github_email.as_deref().or_else(|| {
+        social_user
+            .email
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+    }) else {
         let msg = translate(
             req,
             "errors.social_login_bad_response",
@@ -500,7 +580,7 @@ async fn social_register_callback(
         .get("registration-restrict")
         .await?;
     let restriction_active = restriction.as_str().is_some_and(|s| !s.is_empty());
-    let provider_email_verified = social_user.email_verified == Some(true);
+    let provider_email_verified = github_email.is_some() || social_user.email_verified == Some(true);
 
     // Hardening (ADR 0009 §6 / T23): when `registration-restrict` is active, auto-registration
     // requires a verified provider email so an attacker cannot claim an allowlisted domain with
@@ -602,6 +682,7 @@ async fn social_register_callback(
             _ => Failure::Internal,
         })?;
 
+    req.session.auth_evidence = membership.map(|checked| checked.evidence(registration.user.id));
     let success_flash = ("success", translate(req, "auth.register_success", &[]));
     mfa::finish_login_outcome_with_confirmation(req, outcome, &old_fp, Some(success_flash), confirmation_sent)
 }
@@ -614,6 +695,12 @@ async fn detach(req: &mut WebRequest<'_>, raw_driver: &str) -> Result<Response> 
     let Some(driver) = SocialDriver::parse(&normalized) else {
         return driver_not_found(req).await;
     };
+
+    if driver == SocialDriver::Github && req.app.config.social().github_login_only() {
+        let message = translate(req, "auth.github_detach_refused", &[]);
+        req.flash("error", &message);
+        return Ok(req.redirect("/my-account/auth#social-accounts"));
+    }
 
     SocialAccountRepo::new(&req.app.repo)
         .detach(&member, member.id(), driver.as_str())

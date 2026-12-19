@@ -336,7 +336,7 @@ async fn authenticate_session(
         .filter(|session| valid_token(&session.csrf));
     let refresh = existing.is_some();
     let actor = match existing {
-        Some(session) => session_actor(&app.repo, &session).await?,
+        Some(session) => session_actor(app, &session).await?,
         None => None,
     };
     let actor = match actor {

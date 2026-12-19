@@ -61,6 +61,7 @@ use tokio::net::TcpListener;
 use tower::ServiceExt;
 use url::{Url, form_urlencoded};
 
+const GITHUB_TEST_TOKEN: &str = "gho_TESTSENTINEL_github_org_login";
 const ADMIN_EMAIL: &str = "admin@example.invalid";
 const ADMIN_PASS: &str = "testing-password";
 const FIXTURE_KEY: &str = "base64:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
@@ -579,6 +580,7 @@ struct MockSocialState {
     profiles: Mutex<HashMap<String, MockSocialProfile>>,
     observed: Mutex<Vec<String>>,
     twitter_request_tokens: Mutex<HashMap<String, String>>,
+    github_gate: Mutex<HashMap<String, (StatusCode, String, Duration)>>,
     twitter_token_seq: AtomicUsize,
 }
 
@@ -603,6 +605,7 @@ impl MockSocialState {
             profiles: Mutex::new(profiles),
             observed: Mutex::new(Vec::new()),
             twitter_request_tokens: Mutex::new(HashMap::new()),
+            github_gate: Mutex::new(HashMap::new()),
             twitter_token_seq: AtomicUsize::new(1),
         })
     }
@@ -690,15 +693,47 @@ async fn social_mock_handler(State(state): State<Arc<MockSocialState>>, request:
             if form.get("code_verifier").is_some_and(|v| !v.is_empty()) {
                 state.record("github:pkce");
             }
-            Json(json!({"access_token": "tok-github", "token_type": "bearer"})).into_response()
+            Json(json!({"access_token": GITHUB_TEST_TOKEN, "token_type": "bearer"})).into_response()
         }
         ("api.github.com", "/user") => {
             let p = state.profile("github");
             let mut obj = json!({"id": p.id, "login": "gh-login"});
+            if let Ok(id) = p.id.parse::<u64>() {
+                obj["id"] = json!(id);
+            }
             if let Some(n) = p.name {
                 obj["name"] = json!(n);
             }
             Json(obj).into_response()
+        }
+        ("api.github.com", path)
+            if path.starts_with("/user/memberships/orgs/")
+                || (path == "/user/emails" && parts.uri.query() == Some("per_page=100")) =>
+        {
+            assert_eq!(parts.method, Method::GET);
+            assert_eq!(
+                parts.headers[header::AUTHORIZATION],
+                format!("Bearer {GITHUB_TEST_TOKEN}")
+            );
+            assert_eq!(parts.headers[header::ACCEPT], "application/vnd.github+json");
+            assert_eq!(parts.headers["x-github-api-version"], "2022-11-28");
+            assert_eq!(
+                parts.headers[header::USER_AGENT],
+                concat!("oxshelf/", env!("CARGO_PKG_VERSION"))
+            );
+            let key = parts.uri.path_and_query().map_or(path, |value| value.as_str());
+            state.record(key);
+            let answer = state
+                .github_gate
+                .lock()
+                .ok()
+                .and_then(|answers| answers.get(key).cloned());
+            if let Some((status, body, delay)) = answer {
+                tokio::time::sleep(delay).await;
+                (status, body).into_response()
+            } else {
+                StatusCode::NOT_FOUND.into_response()
+            }
         }
         ("api.github.com", "/user/emails") => {
             state.record("github:emails");
@@ -1012,7 +1047,16 @@ async fn spawn_avatar_server() -> Result<(SocketAddr, tokio::task::JoinHandle<()
 // Shared HTTP test server and cookie-preserving client harness
 // ---------------------------------------------------------------------------
 
+struct CapturedMail(Arc<oxshelf_mail::ArrayTransport>);
+
+impl oxshelf_mail::MailTransport for CapturedMail {
+    fn send(&self, message: oxshelf_mail::EmailMessage) -> oxshelf_mail::SendFuture<'_> {
+        self.0.send(message)
+    }
+}
+
 struct Server {
+    mail: Arc<oxshelf_mail::ArrayTransport>,
     router: Router,
     sessions_dir: tempfile::TempDir,
     _media_dir: tempfile::TempDir,
@@ -1024,6 +1068,16 @@ impl Server {
         extra_env: Vec<(&str, String)>,
         oidc_idp: Option<Arc<MockIdpState>>,
         social_mock: Option<Arc<MockSocialState>>,
+    ) -> Result<Self> {
+        Self::start_with(fixture, extra_env, oidc_idp, social_mock, |app| app).await
+    }
+
+    async fn start_with(
+        fixture: &Fixture,
+        extra_env: Vec<(&str, String)>,
+        oidc_idp: Option<Arc<MockIdpState>>,
+        social_mock: Option<Arc<MockSocialState>>,
+        setup: impl FnOnce(WebApp) -> WebApp,
     ) -> Result<Self> {
         let media_dir = tempfile::tempdir()?;
         let mut pairs = vec![
@@ -1041,11 +1095,15 @@ impl Server {
         let config = OxShelfConfig::from_pairs(pairs)?;
         let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
         let mut services = Services::load(&config, root).map_err(|error| error.to_string())?;
+        let mail = Arc::new(oxshelf_mail::ArrayTransport::default());
+        services.mail = Box::new(CapturedMail(mail.clone()));
         let sessions_dir = tempfile::tempdir()?;
         services.sessions = Box::new(FileSessions::new(sessions_dir.path(), Duration::from_secs(3600)));
 
         let users = fixture.table("users");
-        let hash = bcrypt::hash(ADMIN_PASS, 4)?;
+        static ADMIN_HASH: std::sync::LazyLock<bcrypt::BcryptResult<String>> =
+            std::sync::LazyLock::new(|| bcrypt::hash(ADMIN_PASS, 4));
+        let hash = ADMIN_HASH.as_ref().map_err(ToString::to_string)?;
         sqlx::query(AssertSqlSafe(format!(
             "UPDATE {users} SET email=?,password=?,email_confirmed=1 WHERE id=1"
         )))
@@ -1055,7 +1113,18 @@ impl Server {
         .await?;
 
         fixture.install_oxshelf().await?;
-        let mut app = WebApp::new(config, fixture.repo.clone(), services, root)?;
+        let theme_root = if config.get("APP_THEME") == Some("github-session-probe") {
+            let views = media_dir.path().join("themes/github-session-probe/help");
+            std::fs::create_dir_all(&views)?;
+            std::fs::write(
+                views.join("licenses.blade.html"),
+                "{{ if current_user(context('user')).is_guest { 'metadata guest' } else { 'metadata member' } }}",
+            )?;
+            media_dir.path()
+        } else {
+            root
+        };
+        let mut app = WebApp::new(config, fixture.repo.clone(), services, theme_root)?;
         if let Some(idp) = oidc_idp {
             app = app.with_oidc_transport(Arc::new(AxumOidcTransport { router: idp.router() }));
         }
@@ -1066,8 +1135,9 @@ impl Server {
         }
 
         Ok(Self {
-            router: web_router(app),
+            router: web_router(setup(app)),
             sessions_dir,
+            mail,
             _media_dir: media_dir,
         })
     }
@@ -2453,6 +2523,7 @@ async fn socialite_all_ten_drivers_end_to_end() -> Result<()> {
                         Some("S256")
                     );
                 }
+                "github" => assert_eq!(params.get("scope").map(String::as_str), Some("user:email")),
                 "azure" => assert!(auth_url.contains("/contoso-tenant/oauth2/v2.0/authorize")),
                 "okta" => assert!(auth_url.starts_with("https://okta.example.test/")),
                 "gitlab" => assert!(auth_url.starts_with("https://git.example.test/")),
@@ -3094,3 +3165,6 @@ async fn socialite_matrix_errors_csrf_escaping_register_hardening_and_ui() -> Re
     })
     .await
 }
+
+#[path = "github_org_http.rs"]
+mod github_org_http;

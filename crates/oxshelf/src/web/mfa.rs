@@ -76,7 +76,18 @@ async fn active_pending_user(req: &mut WebRequest<'_>) -> Result<Option<(UserCon
     let Some(pending) = req.session.mfa.active_pending_login(now_unix()).cloned() else {
         return Ok(None);
     };
-    let candidate = req.app.repo.session_candidate(pending.user_id).await?;
+    if !session_evidence_valid(req.app, &req.session, pending.user_id) {
+        req.end_evidence_session();
+        return Ok(None);
+    }
+    let candidate = if matches!(pending.method.as_str(), "github" | "sign_in_code") {
+        req.app
+            .repo
+            .external_session_candidate(pending.user_id, None)
+            .await?
+    } else {
+        req.app.repo.session_candidate(pending.user_id).await?
+    };
     let current_fp = candidate
         .as_ref()
         .and_then(|user| user.session_fingerprint(req.session.csrf.as_bytes()));
@@ -197,6 +208,7 @@ pub(super) fn finish_login_outcome_with_confirmation(
     extra_flash: Option<(&str, String)>,
     confirmation_just_sent: bool,
 ) -> Result<Response> {
+    let evidence = req.session.auth_evidence.take();
     let preserved_oidc_id_token = req.session.oidc_id_token.take();
     let preserved_saml2_session_index = req.session.saml2_session_index.take();
     let preserved_saml2_name_id = req.session.saml2_name_id.take();
@@ -228,6 +240,8 @@ pub(super) fn finish_login_outcome_with_confirmation(
                 mfa.clear_verified();
             }
             req.session.mfa = mfa;
+            req.session.auth_evidence =
+                evidence.filter(|evidence| evidence.user_id == user.id() && evidence.kind.method() == method);
             if method == "oidc" {
                 req.session.oidc_id_token = preserved_oidc_id_token;
             }
@@ -264,6 +278,8 @@ pub(super) fn finish_login_outcome_with_confirmation(
             mfa.rebind_fingerprint(user.id(), old_fp, &new_fp);
             req.session.mfa = mfa;
             req.session.intended = preserved_intended;
+            req.session.auth_evidence = evidence
+                .filter(|evidence| evidence.user_id == user.id() && evidence.kind.method() == pending.method);
             if pending.method == "oidc" {
                 req.session.oidc_id_token = preserved_oidc_id_token;
             }
@@ -342,6 +358,10 @@ async fn complete_mfa_verification(
     old_fp: &str,
     extra_flash: Option<(&str, String)>,
 ) -> Result<Response> {
+    if !session_evidence_valid(req.app, &req.session, user.id()) {
+        req.end_evidence_session();
+        return Ok(req.redirect("/login"));
+    }
     let _ = req.session.mfa.mark_verified(user.id(), old_fp.to_owned());
     let outcome = match LoginService::new(&req.app.repo)
         .reattempt_login_for(

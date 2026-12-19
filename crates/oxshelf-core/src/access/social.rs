@@ -115,6 +115,9 @@ pub fn build_socialite_manager(
             SocialDriver::Google if social.google_select_account => {
                 cfg = cfg.with_option("select_account", "true");
             }
+            SocialDriver::Github if !social.github_allowed_orgs().is_empty() => {
+                cfg = cfg.with_scopes(["read:org"]);
+            }
             SocialDriver::Azure => {
                 if let Some(tenant) = &social.azure_tenant {
                     cfg = cfg.with_option("tenant", tenant.as_str());

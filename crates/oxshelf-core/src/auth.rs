@@ -483,13 +483,33 @@ impl Repository {
     /// Loads a non-public user candidate with its current credential digest, without
     /// applying email-confirmation or MFA gates. Used by `LoginService::login`.
     pub async fn session_candidate(&self, id: u32) -> DomainResult<Option<UserContext>> {
-        self.load_session_candidate(id, None).await
+        self.load_session_candidate(id, None, false).await
+    }
+
+    /// Loads a candidate for a proven password-independent factor such as a sign-in code.
+    ///
+    /// The caller must first authenticate the user or validate their stored session
+    /// binding. Pass `None` before the login gate or `Some(mfa_verified)` on restore.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository) -> oxshelf_core::DomainResult<()> {
+    /// let candidate = repo.external_session_candidate(42, None).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn external_session_candidate(
+        &self,
+        id: u32,
+        mfa_verified: Option<bool>,
+    ) -> DomainResult<Option<UserContext>> {
+        self.load_session_candidate(id, mfa_verified, true).await
     }
 
     async fn load_session_candidate(
         &self,
         id: u32,
         require_verified: Option<bool>,
+        external_factor: bool,
     ) -> DomainResult<Option<UserContext>> {
         let confirm = require_verified.is_some() && self.confirmation_required().await?;
         let mut tx = self.pool.begin_write().await?;
@@ -505,7 +525,7 @@ impl Repository {
                 .bind(id)
                 .fetch_one(&mut *tx)
                 .await?;
-        if !has_usable_password(&hash) || (confirm && !ctx.user().email_confirmed) {
+        if (!external_factor && !has_usable_password(&hash)) || (confirm && !ctx.user().email_confirmed) {
             return Ok(None);
         }
         if require_verified == Some(false) {
@@ -544,7 +564,7 @@ impl Repository {
         id: u32,
         mfa_verified: bool,
     ) -> DomainResult<Option<UserContext>> {
-        self.load_session_candidate(id, Some(mfa_verified)).await
+        self.load_session_candidate(id, Some(mfa_verified), false).await
     }
 
     /// Loads a session candidate with its current credential and checks password-only eligibility.

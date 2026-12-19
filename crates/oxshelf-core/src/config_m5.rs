@@ -8,7 +8,10 @@ use subtle::ConstantTimeEq;
 use url::Url;
 use zeroize::Zeroize;
 
-use crate::config::{ConfigError, bool_setting, enabled_setting};
+use crate::{
+    access::github_org::Organization,
+    config::{ConfigError, bool_setting, enabled_setting},
+};
 
 /// Redacted secret string that zeroizes its buffer on drop.
 #[derive(Clone)]
@@ -1007,6 +1010,9 @@ pub struct SocialDriverConfig {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SocialConfig {
     drivers: [SocialDriverConfig; 10],
+    github_allowed_orgs: Vec<Organization>,
+    github_login_only: bool,
+    github_org_recheck_minutes: u64,
     /// `GOOGLE_SELECT_ACCOUNT`: sends `prompt=select_account` to Google.
     pub google_select_account: bool,
     /// `AZURE_TENANT`: optional Azure tenant identifier.
@@ -1052,6 +1058,38 @@ impl SocialConfig {
             .try_into()
             .map_err(|_| ConfigError::Invalid("SOCIAL_DRIVERS"))?;
 
+        let github_allowed_orgs = get("GITHUB_ALLOWED_ORGS")
+            .map(Organization::parse_list)
+            .transpose()
+            .map_err(|_| ConfigError::Invalid("GITHUB_ALLOWED_ORGS"))?
+            .unwrap_or_default();
+        let github_login_only = bool_setting(get("GITHUB_LOGIN_ONLY"), "GITHUB_LOGIN_ONLY", false)?;
+        let github_org_recheck_minutes = match get("GITHUB_ORG_RECHECK_MINUTES") {
+            Some(raw) => raw
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|value| (5..=10080).contains(value))
+                .ok_or(ConfigError::Invalid("GITHUB_ORG_RECHECK_MINUTES"))?,
+            None => 480,
+        };
+        let github_active = drivers[SocialDriver::Github as usize].active;
+        if !github_allowed_orgs.is_empty() && !github_active {
+            return Err(ConfigError::Invalid(
+                "GITHUB_ALLOWED_ORGS requires an active GitHub driver",
+            ));
+        }
+        if github_login_only
+            && (!github_active
+                || drivers
+                    .iter()
+                    .any(|d| d.active && d.driver != SocialDriver::Github))
+        {
+            return Err(ConfigError::Invalid(
+                "GITHUB_LOGIN_ONLY requires GitHub as the only active social driver",
+            ));
+        }
+
         let google_select_account =
             bool_setting(get("GOOGLE_SELECT_ACCOUNT"), "GOOGLE_SELECT_ACCOUNT", false)?;
         let azure_tenant = enabled_setting(get("AZURE_TENANT").map(str::trim)).map(str::to_owned);
@@ -1066,11 +1104,47 @@ impl SocialConfig {
 
         Ok(Self {
             drivers,
+            github_allowed_orgs,
+            github_login_only,
+            github_org_recheck_minutes,
             google_select_account,
             azure_tenant,
             okta_base_url,
             gitlab_base_uri,
         })
+    }
+
+    /// Allowed GitHub organizations in check order. An empty slice disables the gate.
+    ///
+    /// ```
+    /// let cfg = oxshelf_core::config::OxShelfConfig::from_pairs([("APP_ENV", "local")])?;
+    /// assert!(cfg.social().github_allowed_orgs().is_empty());
+    /// # Ok::<(), oxshelf_core::config::ConfigError>(())
+    /// ```
+    pub fn github_allowed_orgs(&self) -> &[Organization] {
+        &self.github_allowed_orgs
+    }
+
+    /// Whether GitHub is configured as the only interactive sign-in provider.
+    ///
+    /// ```
+    /// let cfg = oxshelf_core::config::OxShelfConfig::from_pairs([("APP_ENV", "local")])?;
+    /// assert!(!cfg.social().github_login_only());
+    /// # Ok::<(), oxshelf_core::config::ConfigError>(())
+    /// ```
+    pub fn github_login_only(&self) -> bool {
+        self.github_login_only
+    }
+
+    /// Maximum age of organization-backed browser authentication, in minutes.
+    ///
+    /// ```
+    /// let cfg = oxshelf_core::config::OxShelfConfig::from_pairs([("APP_ENV", "local")])?;
+    /// assert_eq!(cfg.social().github_org_recheck_minutes(), 480);
+    /// # Ok::<(), oxshelf_core::config::ConfigError>(())
+    /// ```
+    pub fn github_org_recheck_minutes(&self) -> u64 {
+        self.github_org_recheck_minutes
     }
 
     /// Returns configuration for a specific driver.

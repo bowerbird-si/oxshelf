@@ -5,6 +5,7 @@ mod api_tokens_web;
 mod auth;
 mod block_editor;
 mod duplicates;
+mod github;
 mod graph;
 mod inertia;
 mod inertia_api;
@@ -48,6 +49,7 @@ use oxshelf_core::{
     settings::{SettingsRepo, coerce, default_value},
 };
 use oxshelf_lang::LocaleManager;
+use oxshelf_lang::Translator as _;
 use oxshelf_views::{RenderRequestContext, ViewEngine, ViewError, resolve_public_asset};
 use rand::{
     RngExt,
@@ -113,6 +115,8 @@ pub struct WebApp {
     embeddings_enabled: Arc<AtomicBool>,
     oidc_transport: Option<Arc<dyn laravel_rust_oidc_core::HttpTransport>>,
     social_transport: Option<Arc<dyn laravel_rust_socialite_providers_core::HttpTransport>>,
+    github_check_deadline: Duration,
+    unix_clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     ldap_transport: Option<Arc<dyn laravel_rust_ldap_core::LdapTransport>>,
     saml2_metadata_fetcher: Option<Arc<dyn oxshelf_core::access::saml2::Saml2MetadataFetcher>>,
     oidc_discovery_lock: tokio::sync::Mutex<()>,
@@ -159,6 +163,14 @@ impl WebApp {
         })?;
         let media_storage = oxshelf_core::media::MediaStorage::new(&config, root)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+        let social_transport = if config.social().github_allowed_orgs().is_empty() {
+            None
+        } else {
+            Some(Arc::new(
+                laravel_rust_socialite_providers_core::ReqwestTransport::new()
+                    .map_err(std::io::Error::other)?,
+            ) as _)
+        };
         let config = Arc::new(config);
         let activity_queue = m3c::ActivityQueue {
             wake: Default::default(),
@@ -218,7 +230,9 @@ impl WebApp {
             reset_jobs: Arc::new(tokio::sync::Semaphore::new(16)),
             upload_limiter,
             oidc_transport: None,
-            social_transport: None,
+            social_transport,
+            github_check_deadline: Duration::from_secs(10),
+            unix_clock: Arc::new(|| mfa::now_unix().try_into().unwrap_or_default()),
             ldap_transport: None,
             saml2_metadata_fetcher: None,
             oidc_discovery_lock: tokio::sync::Mutex::new(()),
@@ -257,6 +271,31 @@ impl WebApp {
         transport: Arc<dyn laravel_rust_socialite_providers_core::HttpTransport>,
     ) -> Self {
         self.social_transport = Some(transport);
+        self
+    }
+
+    /// Replaces the deadlines for GitHub membership and verified-email lookups.
+    /// Each lookup receives its own budget. This is useful with a fake transport in tests.
+    ///
+    /// ```no_run
+    /// # fn example(app: oxshelf::WebApp) -> oxshelf::WebApp {
+    /// app.with_github_check_deadline(std::time::Duration::from_millis(100))
+    /// # }
+    /// ```
+    pub fn with_github_check_deadline(mut self, deadline: Duration) -> Self {
+        self.github_check_deadline = deadline;
+        self
+    }
+
+    /// Overrides the UTC Unix-seconds clock used for authentication evidence and sign-in codes.
+    ///
+    /// ```no_run
+    /// # fn example(app: oxshelf::WebApp) -> oxshelf::WebApp {
+    /// app.with_clock(|| 1_800_000_000)
+    /// # }
+    /// ```
+    pub fn with_clock(mut self, clock: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
+        self.unix_clock = Arc::new(clock);
         self
     }
 
@@ -455,12 +494,36 @@ fn maybe_spawn_cache_gc(app: &Arc<WebApp>) {
     }
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct AuthEvidence {
+    user_id: u32,
+    kind: AuthEvidenceKind,
+    at: u64,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum AuthEvidenceKind {
+    GithubOrg { github_user_id: u64, org_id: u64 },
+    SignInCode,
+}
+
+impl AuthEvidenceKind {
+    fn method(self) -> &'static str {
+        match self {
+            Self::GithubOrg { .. } => "github",
+            Self::SignInCode => "sign_in_code",
+        }
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Session {
     csrf: String,
     user_id: Option<u32>,
     #[serde(default)]
     security_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auth_evidence: Option<AuthEvidence>,
     #[serde(default)]
     fingerprint: Option<String>,
     #[serde(default)]
@@ -575,21 +638,50 @@ fn cookie<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option<&'a str> {
     (ids.next().is_none() && valid_token(first)).then_some(first)
 }
 
-async fn session_actor(repo: &Repository, session: &Session) -> Result<Option<UserContext>> {
+fn session_evidence_valid(app: &WebApp, session: &Session, user_id: u32) -> bool {
+    let social = app.config.social();
+    if social.github_allowed_orgs().is_empty() {
+        return true;
+    }
+    let Some(evidence) = session.auth_evidence else {
+        return !social.github_login_only();
+    };
+    if !social.github_login_only() && !matches!(evidence.kind, AuthEvidenceKind::GithubOrg { .. }) {
+        return true;
+    }
+    evidence.user_id == user_id
+        && (app.unix_clock)()
+            < evidence
+                .at
+                .saturating_add(social.github_org_recheck_minutes() * 60)
+}
+
+async fn session_actor(app: &WebApp, session: &Session) -> Result<Option<UserContext>> {
     let Some(id) = session.user_id else {
         return Ok(None);
     };
+    if !session_evidence_valid(app, session, id) {
+        return Ok(None);
+    }
     let mfa_verified = session.mfa_verified_for(id);
-    Ok(repo
-        .session_user_with_mfa(id, mfa_verified)
-        .await?
-        .filter(|actor| {
-            actor.security_epoch() == session.security_epoch
-                && actor
-                    .session_fingerprint(session.csrf.as_bytes())
-                    .zip(session.fingerprint.as_deref())
-                    .is_some_and(|(current, stored)| bool::from(current.as_bytes().ct_eq(stored.as_bytes())))
-        }))
+    let external_factor = session
+        .auth_evidence
+        .is_some_and(|evidence| evidence.user_id == id)
+        || app.config.social().github_login_only();
+    let candidate = if external_factor {
+        app.repo
+            .external_session_candidate(id, Some(mfa_verified))
+            .await?
+    } else {
+        app.repo.session_user_with_mfa(id, mfa_verified).await?
+    };
+    Ok(candidate.filter(|actor| {
+        actor.security_epoch() == session.security_epoch
+            && actor
+                .session_fingerprint(session.csrf.as_bytes())
+                .zip(session.fingerprint.as_deref())
+                .is_some_and(|(current, stored)| bool::from(current.as_bytes().ct_eq(stored.as_bytes())))
+    }))
 }
 
 fn relative<'a>(mount: &str, path: &'a str) -> Option<&'a str> {
@@ -796,6 +888,10 @@ impl WebRequest<'_> {
         self.rotate = true;
         self.session.csrf = token();
         self.session.user_id = actor.map(UserContext::id);
+        self.session.auth_evidence = self
+            .session
+            .auth_evidence
+            .filter(|evidence| self.session.user_id == Some(evidence.user_id));
         self.session.security_epoch = actor.map_or(0, UserContext::security_epoch);
         self.session.context_bookshelf_id = None;
         self.session.page_editor = None;
@@ -827,6 +923,17 @@ impl WebRequest<'_> {
         .map_err(|_| Failure::Internal)?
         .map_err(|_| Failure::Internal)?;
         Ok(())
+    }
+
+    fn end_evidence_session(&mut self) {
+        self.session = Session::default();
+        self.sign_in(None);
+        let message = self.app.services.translations.translate(
+            "auth.github_session_ended",
+            &[],
+            Some(&self.ctx.locale),
+        );
+        self.flash("warning", &message);
     }
 
     async fn load_context(&mut self) -> Result<()> {
@@ -888,8 +995,17 @@ impl WebRequest<'_> {
             .iter()
             .map(|(key, value)| (key.to_owned(), json!(value)))
             .collect();
-        if self.session.user_id.is_some() {
-            if let Some(actor) = session_actor(&self.app.repo, &self.session).await? {
+        let evidence_user_id = self.session.user_id.or_else(|| {
+            self.session
+                .mfa
+                .pending_login
+                .as_ref()
+                .map(|pending| pending.user_id)
+        });
+        if evidence_user_id.is_some_and(|id| !session_evidence_valid(self.app, &self.session, id)) {
+            self.end_evidence_session();
+        } else if self.session.user_id.is_some() {
+            if let Some(actor) = session_actor(self.app, &self.session).await? {
                 self.actor = Some(actor);
             } else {
                 self.session = Session::default();
@@ -1211,6 +1327,11 @@ async fn serve_request(app: Arc<WebApp>, request: Request) -> Response {
         headers(&mut response, &nonce, true, &app.config);
         return response;
     };
+    if auth::closed_by_github_mode(&app.config, &path, &parts.method) {
+        let mut response = StatusCode::NOT_FOUND.into_response();
+        headers(&mut response, &nonce, true, &app.config);
+        return response;
+    }
     if path.trim_end_matches('/') == "/mcp" {
         return mcp::serve(&app, parts, body).await;
     }

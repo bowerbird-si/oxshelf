@@ -793,3 +793,46 @@ fn assert_safe_doc_html(html: &str) {
         }
     }
 }
+
+/// Exercises organization pin parsing and classifies a membership for a fixed test identity.
+///
+/// ```
+/// use oxshelf_core::{access::github_org::Membership, fuzzing};
+/// assert_eq!(fuzzing::github_membership(b"null"), Membership::Unverified);
+/// ```
+pub fn github_membership(data: &[u8]) -> crate::access::github_org::Membership {
+    use crate::access::github_org::{Membership, Organization};
+
+    if let Ok(raw) = std::str::from_utf8(data) {
+        let _ = Organization::parse_list(raw);
+    }
+    Organization::parse_list("acme-docs:1000001")
+        .ok()
+        .and_then(|pins| pins.into_iter().next())
+        .map_or(Membership::Unverified, |pin| {
+            pin.membership(200, data, Some(9007199254740993))
+        })
+}
+
+/// Exercises verified primary email parsing, including consistency with the driver email.
+///
+/// ```
+/// assert!(!oxshelf_core::fuzzing::github_emails(b"[]"));
+/// ```
+pub fn github_emails(data: &[u8]) -> bool {
+    use crate::access::github_org::verified_email;
+
+    let _ = verified_email(data, Some("jane@example.test"));
+    verified_email(data, None).is_ok()
+}
+
+/// Exercises sign-in code parsing and verification against a fixed test key and time.
+///
+/// ```
+/// assert!(!oxshelf_core::fuzzing::sign_in_code(b"invalid"));
+/// ```
+pub fn sign_in_code(data: &[u8]) -> bool {
+    std::str::from_utf8(data).is_ok_and(|code| {
+        crate::access::sign_in_code::verify(b"oxshelf fuzz fixture key 0123456", code, 100).is_ok()
+    })
+}

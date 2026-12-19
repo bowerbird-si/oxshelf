@@ -1,6 +1,6 @@
 use super::*;
 use oxshelf_core::{
-    access::{AccessError, CheckGuard, LoginService},
+    access::{AccessError, CheckGuard, LoginOutcome, LoginService, sign_in_code},
     auth::AccountToken,
     config::AuthMethod,
 };
@@ -9,6 +9,8 @@ use oxshelf_mail::MailConfig;
 
 use std::collections::{HashMap, VecDeque};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+
+const SIGN_IN_CODE_SCOPE: &str = "sign-in-code";
 
 type Bucket = (Option<IpAddr>, &'static str, String);
 
@@ -43,7 +45,12 @@ impl Limits {
             ((client, scope, format!("account:{account}")), 8),
         ];
         let mut allowed = true;
-        for (key, max) in keys {
+        let buckets = if scope == SIGN_IN_CODE_SCOPE {
+            1
+        } else {
+            keys.len()
+        };
+        for (key, max) in keys.into_iter().take(buckets) {
             if self.attempts.len() >= MAX_BUCKETS && !self.attempts.contains_key(&key) {
                 allowed = false;
                 break;
@@ -101,6 +108,84 @@ async fn send(app: &WebApp, email: &str, subject: &str, url: url::Url) -> Result
         .map_err(|_| Failure::Internal)
 }
 
+pub(super) fn closed_by_github_mode(config: &OxShelfConfig, path: &str, method: &Method) -> bool {
+    let path = path.trim_end_matches('/');
+    let github_only = config.social().github_login_only();
+    match path {
+        "/login/code" => !github_only,
+        _ if !github_only => false,
+        "/login" => !matches!(*method, Method::GET | Method::HEAD),
+        "/register" | "/register/service" | "/register/invite" | "/password/email" | "/password/reset" => {
+            true
+        }
+        _ => {
+            path.starts_with("/register/service/")
+                || path.starts_with("/register/invite/")
+                || path.starts_with("/password/reset/")
+        }
+    }
+}
+
+fn auth_text(req: &WebRequest<'_>, key: &str) -> String {
+    req.app
+        .services
+        .translations
+        .translate(key, &[], Some(&req.ctx.locale))
+}
+
+fn refuse_sign_in_code(req: &mut WebRequest<'_>) -> Response {
+    let message = auth_text(req, "auth.sign_in_code_invalid");
+    req.flash("error", &message);
+    req.redirect("/login/code")
+}
+
+async fn redeem_sign_in_code(req: &mut WebRequest<'_>) -> Result<Response> {
+    let app = req.app;
+    let key = app.config.app_key().ok_or(Failure::Internal)?;
+    let Ok(claims) = sign_in_code::verify(key.as_bytes(), req.form.text("code"), (app.unix_clock)()) else {
+        return Ok(refuse_sign_in_code(req));
+    };
+    let mut redeemed_at = 0;
+    let committed_epoch = app
+        .repo
+        .redeem_sign_in_code(claims, || {
+            redeemed_at = (app.unix_clock)();
+            redeemed_at
+        })
+        .await?;
+    let Some(committed_epoch) = committed_epoch else {
+        return Ok(refuse_sign_in_code(req));
+    };
+    let mut state = Default::default();
+    let outcome = LoginService::new(&app.repo)
+        .login_with_sign_in_code(
+            claims.user_id(),
+            committed_epoch,
+            &mut state,
+            req.session.csrf.as_bytes(),
+            mfa::now_unix(),
+        )
+        .await;
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(AccessError::Domain(error)) => return Err(error.into()),
+        Err(_) => return Ok(refuse_sign_in_code(req)),
+    };
+    let user = match &outcome {
+        LoginOutcome::Stopped { user, .. } | LoginOutcome::Authenticated { user, .. } => user,
+    };
+    let old_fp = user
+        .session_fingerprint(req.session.csrf.as_bytes())
+        .ok_or(Failure::Internal)?;
+    req.session.mfa = state;
+    req.session.auth_evidence = Some(AuthEvidence {
+        user_id: user.id(),
+        kind: AuthEvidenceKind::SignInCode,
+        at: redeemed_at,
+    });
+    mfa::finish_login_outcome(req, outcome, &old_fp, None)
+}
+
 pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
     let get = matches!(req.method, Method::GET | Method::HEAD);
     let post = req.method == Method::POST;
@@ -109,6 +194,7 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
     let standard = auth_method == AuthMethod::Standard;
     let throttle = match path {
         ["login"] if post => Some("login"),
+        ["login", "code"] if post => Some(SIGN_IN_CODE_SCOPE),
         ["register"] if post => Some("register"),
         ["password", "email"] if post => Some("password-email"),
         ["password", "reset", ..] if post || get => Some("password-reset"),
@@ -117,7 +203,9 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
         _ => None,
     };
     if let Some(scope) = throttle {
-        let account = if auth_method == AuthMethod::Ldap && scope == "login" {
+        let account = if scope == SIGN_IN_CODE_SCOPE {
+            ""
+        } else if auth_method == AuthMethod::Ldap && scope == "login" {
             req.form.get("username").unwrap_or_default()
         } else {
             req.form
@@ -135,6 +223,16 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
         }
     }
     match path {
+        ["login", "code"] if get => {
+            req.render("auth.sign-in-code", json!({
+                "page_title": auth_text(req, "auth.sign_in_code_title"),
+                "label": auth_text(req, "auth.sign_in_code_label"),
+                "help": auth_text(req, "auth.sign_in_code_help"),
+                "submit_label": auth_text(req, "auth.sign_in_code_submit"),
+            })).await
+        }
+        ["login", "code"] if post => redeem_sign_in_code(req).await,
+        ["login", "code"] => Err(method_not_allowed()),
         ["login"] if get => {
             if req.session.user_id.is_some() {
                 return Ok(req.redirect("/"));
@@ -144,7 +242,11 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
             // forever and the user can read the error.
             let prevent_auto_init =
                 req.query.get("prevent_auto_init") == Some("true") || req.ctx.session.contains_key("error");
+            let github_only = req.app.config.social().github_login_only();
             if !prevent_auto_init && LoginService::should_auto_initiate(&req.app.config) {
+                if github_only {
+                    return Ok(req.redirect("/login/service/github"));
+                }
                 return req.render(
                     "auth.login-initiate",
                     json!({"auth_method": auth_method.as_str(), "page_title": "Log in"}),
@@ -154,6 +256,7 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
                 "auth.login",
                 json!({
                     "auth_method": auth_method.as_str(),
+                    "github_only": github_only,
                     "social_drivers": social::active_drivers_map(req.app),
                     "page_title": "Log in",
                 }),

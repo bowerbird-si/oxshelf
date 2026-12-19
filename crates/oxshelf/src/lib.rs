@@ -99,6 +99,45 @@ pub async fn boot_database(config: &OxShelfConfig) -> Result<(Repository, Baseli
     Repository::boot(config).await
 }
 
+/// Validates the database prerequisites for serving GitHub-only sign-in.
+///
+/// Run this after database boot and before accepting traffic. The CLI remains available
+/// so the operator can replace the default administrator account.
+///
+/// ```no_run
+/// # async fn example(config: &oxshelf_core::config::OxShelfConfig, repo: &oxshelf_core::repository::Repository) -> oxshelf_core::DomainResult<()> {
+/// oxshelf::validate_server_auth(config, repo).await?;
+/// # Ok(())
+/// # }
+/// ```
+pub async fn validate_server_auth(
+    config: &OxShelfConfig,
+    repo: &Repository,
+) -> oxshelf_core::DomainResult<()> {
+    let social = config.social();
+    if social.github_login_only() {
+        if repo
+            .verify_standard_credentials("admin@admin.com", "password")
+            .await?
+            .is_some()
+        {
+            return Err(oxshelf_core::DomainError::Invalid(
+                "GitHub-only mode refuses the default credentials for admin@admin.com. Run bookstack:create-admin --initial or delete the account.",
+            ));
+        }
+        if social.github_allowed_orgs().is_empty()
+            && social
+                .driver(oxshelf_core::config::SocialDriver::Github)
+                .auto_register
+        {
+            log::warn!(
+                "GitHub-only mode with GITHUB_AUTO_REGISTER=true and no GITHUB_ALLOWED_ORGS allows registration by any GitHub account"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Returns a startup warning when `mfa_values` rows exist in the database while `APP_KEY` is absent.
 pub async fn startup_mfa_warning(config: &OxShelfConfig, repo: &Repository) -> Option<String> {
     if config.app_key().is_some() {

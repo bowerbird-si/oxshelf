@@ -79,6 +79,7 @@ activity_types! {
     AUTH_PASSWORD_RESET = "auth_password_reset_request",
     AUTH_PASSWORD_RESET_UPDATE = "auth_password_reset_update",
     AUTH_LOGIN = "auth_login",
+    AUTH_LOGIN_REFUSED = "auth_login_refused",
     AUTH_REGISTER = "auth_register",
     MFA_SETUP_METHOD = "mfa_setup_method",
     MFA_REMOVE_METHOD = "mfa_remove_method",
@@ -485,6 +486,28 @@ impl Repository {
             .await?;
         self.commit_with_activities(tx, [&event]).await?;
         Ok(())
+    }
+
+    /// Records a refused GitHub membership check using OxShelf's own `auth_login_refused` type.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor_id: u32) -> oxshelf_core::DomainResult<()> {
+    /// repo.audit_github_login_refused(actor_id, "github; (42) jane; not_member").await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn audit_github_login_refused(&self, actor_id: u32, detail: &str) -> DomainResult<()> {
+        let mut tx = self.pool.begin_write().await?;
+        let event = self
+            .record_activity_with_ip(
+                &mut tx,
+                actor_id,
+                ActivityType::AUTH_LOGIN_REFUSED,
+                ActivityDetail::Text(detail.to_owned()),
+                None,
+            )
+            .await?;
+        self.commit_with_activities(tx, [&event]).await
     }
 
     /// Records an MFA self-service setup or removal event (`mfa_setup_method` or `mfa_remove_method`).

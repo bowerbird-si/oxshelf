@@ -114,6 +114,7 @@ const COMMANDS: &[(&str, &str, usize, usize)] = &[
     ),
     ("bookstack:update-url", "<oldUrl> <newUrl> [-f] [-n]", 2, 2),
     ("bookstack:db-utf8mb4", "[--database=<connection>] [-n]", 0, 0),
+    ("oxshelf:sign-in-code", "--id=<id>|--email=<email>", 0, 0),
     (
         "oxshelf:migrate-from-bookstack",
         "[--dry-run|--apply] [--json] [--rebuild-indexes] [--theme-path=<path>]",
@@ -612,6 +613,16 @@ async fn run_console(
     if command == "serve" {
         return Err(invalid("invoke the oxshelf executable to serve HTTP"));
     }
+    if command == "oxshelf:sign-in-code" {
+        if config.app_key().is_none() {
+            return Err(invalid("APP_KEY is required to issue a sign-in code"));
+        }
+        if !config.social().github_login_only() {
+            return Err(invalid(
+                "GITHUB_LOGIN_ONLY must be enabled to issue a sign-in code",
+            ));
+        }
+    }
     let owned;
     let pool = if let Some(pool) = pool {
         pool
@@ -804,6 +815,35 @@ async fn run_console(
             ctx.repo.reset_user_mfa(&ctx.admin().await?, id).await?;
             crate::web::invalidate_file_sessions(config, root, id)?;
             writeln!(console.out, "User MFA methods have been reset.")?;
+        }
+        "oxshelf:sign-in-code" => {
+            use oxshelf_core::access::sign_in_code;
+            use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+            let key = config
+                .app_key()
+                .ok_or_else(|| invalid("APP_KEY is required to issue a sign-in code"))?;
+            let id = ctx.single_user(&args).await?;
+            let user = ctx
+                .repo
+                .external_session_candidate(id, None)
+                .await?
+                .ok_or_else(|| invalid("user not found"))?;
+            let now = u64::try_from(OffsetDateTime::now_utc().unix_timestamp())?;
+            let code = sign_in_code::issue(key.as_bytes(), id, user.security_epoch(), now)?;
+            let expiry = sign_in_code::verify(key.as_bytes(), &code, now)?.expires_at();
+            let expiry = OffsetDateTime::from_unix_timestamp(i64::try_from(expiry)?)?.format(&Rfc3339)?;
+            let url = config.url(&["login", "code"])?;
+            writeln!(
+                console.out,
+                "Sign-in code for user {id} ({}), valid for 15 minutes, until {expiry}. It works once:",
+                user.user().email,
+            )?;
+            writeln!(console.out, "{code}")?;
+            writeln!(
+                console.out,
+                "Enter it at {url}. Using it signs this user out everywhere else. MFA still applies."
+            )?;
         }
         "bookstack:update-url" => return database::update_url(&ctx, &args, &mut console).await,
         "bookstack:db-utf8mb4" => {

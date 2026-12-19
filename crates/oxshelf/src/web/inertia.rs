@@ -1302,6 +1302,7 @@ fn map_view(view: &str) -> Option<ViewMapping> {
     Some(match view {
         // Authentication & MFA
         "auth.login" => ("Auth/Login", false, Some(("mode", "standard"))),
+        "auth.sign-in-code" => ("Auth/SignInCode", false, None),
         "auth.login-initiate" => ("Auth/Login", false, Some(("mode", "initiate"))),
         "auth.register" => ("Auth/Register", false, None),
         "auth.register-confirm" => ("Auth/RegisterConfirm", false, Some(("stage", "sent"))),

@@ -11,6 +11,7 @@ const props = defineProps<{
   pageTitle?: string;
   mode?: string;
   auth_method?: string;
+  github_only?: boolean;
   request_email?: boolean;
   social_drivers?: Record<string, string>;
   old?: Record<string, string>;
@@ -22,7 +23,7 @@ const isLdap = computed(() => method.value === 'ldap');
 const isOidc = computed(() => method.value === 'oidc');
 const isSaml2 = computed(() => method.value === 'saml2');
 const showLocalForm = computed(
-  () => props.mode !== 'initiate' && (!isOidc.value && !isSaml2.value),
+  () => !props.github_only && props.mode !== 'initiate' && (!isOidc.value && !isSaml2.value),
 );
 
 const socialEntries = computed(() => Object.entries(props.social_drivers ?? {}));
@@ -174,7 +175,7 @@ function submit(): void {
       </template>
     </div>
 
-    <template v-if="app?.registrationEnabled && method === 'standard'" #footer>
+    <template v-if="!props.github_only && app?.registrationEnabled && method === 'standard'" #footer>
       Don’t have an account?
       <Link :href="mountUrl('/register')">Create one</Link>
     </template>

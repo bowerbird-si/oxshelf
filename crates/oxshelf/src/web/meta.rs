@@ -494,7 +494,7 @@ async fn licenses(app: &WebApp, headers: &HeaderMap, nonce: &str) -> Response {
         if let Some(bytes) = existing
             && let Ok(session) = serde_json::from_slice::<Session>(&bytes)
             && valid_token(&session.csrf)
-            && let Ok(Some(actor)) = session_actor(&app.repo, &session).await
+            && let Ok(Some(actor)) = session_actor(app, &session).await
         {
             ctx.csrf_token = session.csrf;
             let user = actor.user();

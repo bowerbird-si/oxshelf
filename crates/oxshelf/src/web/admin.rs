@@ -12,6 +12,7 @@ use oxshelf_core::{
     trash::{Deletion, TrashCan},
     users::UserInput,
 };
+use oxshelf_lang::Translator;
 use std::collections::{BTreeMap, BTreeSet};
 use tokio::io::AsyncReadExt;
 
@@ -235,6 +236,16 @@ pub(super) fn submitted_roles(form: &Fields) -> Vec<u32> {
                 .filter(|id| *id != 0)
         })
         .collect()
+}
+
+fn refuse_invite(req: &mut WebRequest<'_>, destination: &str) -> Response {
+    let message =
+        req.app
+            .services
+            .translations
+            .translate("auth.github_invites_refused", &[], Some(&req.ctx.locale));
+    req.flash("error", &message);
+    req.redirect(destination)
 }
 
 async fn send_invite(req: &mut WebRequest<'_>, email: &str, token: &str) {
@@ -522,6 +533,9 @@ async fn users(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
         }
         [id, "resend-invite"] if standard == "standard" && req.method == Method::POST => {
             let id = number(id)?;
+            if req.app.config.social().github_login_only() {
+                return Ok(refuse_invite(req, &format!("/settings/users/{id}")));
+            }
             let (email, token) = repo.resend_invite(actor, id).await?;
             send_invite(req, &email, &token).await;
             Ok(req.redirect(&format!("/settings/users/{id}")))
@@ -571,7 +585,8 @@ async fn users(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                     .map(|row| row.driver)
                     .collect();
                 user["social_accounts"] = json!(connected_social);
-                let resend_invite = standard == "standard"
+                let resend_invite = !req.app.config.social().github_login_only()
+                    && standard == "standard"
                     && (!target.is_admin() || actor.is_admin())
                     && repo.invitation_pending(target.user()).await?;
                 let tokens = super::api_tokens_web::listing(req, id).await?;
@@ -589,6 +604,13 @@ async fn users(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                 |id| format!("/settings/users/{id}"),
             );
             let keep = &["name", "email", "external_auth_id", "send_invite", "roles"];
+            let invite = id.is_none() && standard == "standard" && checked(req.form.text("send_invite"));
+            if id.is_none() && req.app.config.social().github_login_only() {
+                if invite {
+                    return Ok(refuse_invite(req, &destination));
+                }
+                return Err(forbidden());
+            }
             let avatar_upload = take_uploaded_bytes(req, "profile_image").await?;
             let prepared_avatar = if let Some((_, bytes)) = avatar_upload {
                 let images = ImageService::new(&req.app.repo, &req.app.media_storage);
@@ -604,7 +626,6 @@ async fn users(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
             };
             let actor = require(req, Permission::UsersManage)?;
             let avatar_reset = checked(req.form.text("profile_image_reset"));
-            let invite = id.is_none() && standard == "standard" && checked(req.form.text("send_invite"));
             let password = req
                 .form
                 .get("password")

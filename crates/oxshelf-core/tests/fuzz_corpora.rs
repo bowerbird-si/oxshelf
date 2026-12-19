@@ -22,7 +22,7 @@ use oxshelf_core::{
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-const EXPECTED_TARGETS: [&str; 14] = [
+const EXPECTED_TARGETS: [&str; 17] = [
     "mfa_legacy_envelope",
     "search_options",
     "page_includes",
@@ -37,6 +37,9 @@ const EXPECTED_TARGETS: [&str; 14] = [
     "wikilinks",
     "doc_validate_render",
     "doc_roundtrip",
+    "github_membership",
+    "github_emails",
+    "sign_in_code",
 ];
 
 fn fuzz_root() -> PathBuf {
@@ -405,5 +408,36 @@ fn replay_doc_roundtrip_corpus() -> TestResult {
     }
     assert!(saw_lossy_unsupported, "missing unsupported.html lossy control");
     assert_eq!(rendered_valid, 4, "all four positive roundtrip seeds must render");
+    Ok(())
+}
+
+#[test]
+fn replay_github_membership_corpus() -> TestResult {
+    use oxshelf_core::access::github_org::Membership;
+
+    for (name, data) in load_corpus("github_membership")? {
+        let expected = match name.as_str() {
+            "active.json" => Membership::Active,
+            "pending.json" => Membership::Pending,
+            _ => Membership::Unverified,
+        };
+        assert_eq!(fuzzing::github_membership(&data), expected, "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn replay_github_emails_corpus() -> TestResult {
+    for (name, data) in load_corpus("github_emails")? {
+        assert_eq!(fuzzing::github_emails(&data), name == "primary.json", "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn replay_sign_in_code_corpus() -> TestResult {
+    for (name, data) in load_corpus("sign_in_code")? {
+        assert_eq!(fuzzing::sign_in_code(&data), name == "authenticated", "{name}");
+    }
     Ok(())
 }

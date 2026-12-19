@@ -7,6 +7,7 @@ use oxshelf_core::{
     api_admin::{AdminListing, RolePatch, UserPatch},
     users::UserInput,
 };
+use oxshelf_lang::Translator;
 use serde_json::json;
 
 pub(super) async fn roles(request: &ApiRequest<'_>, value: Option<&str>, read: bool) -> ApiResult<Response> {
@@ -169,6 +170,18 @@ async fn save_user(request: &ApiRequest<'_>, target: Option<u32>) -> ApiResult<u
     let invite = create
         && v.boolean(data.get("send_invite"), "send_invite", false)
             .unwrap_or_default();
+    if create && request.app.config.social().github_login_only() {
+        if invite {
+            let message =
+                request
+                    .app
+                    .services
+                    .translations
+                    .translate("auth.github_invites_refused", &[], None);
+            return Err(ApiError::validation(json!({"send_invite": [message]})));
+        }
+        return Err(ApiError::status(StatusCode::FORBIDDEN));
+    }
     let assignments = v.array(data.get("roles"), "roles");
     let mut roles = Vec::new();
     if let Some(assignments) = &assignments {

@@ -973,6 +973,43 @@ impl Repository {
         Ok(user)
     }
 
+    /// Consumes authenticated sign-in-code claims and returns the committed security epoch.
+    ///
+    /// The caller verifies the code's MAC first. Expiry is checked after the account lock is
+    /// taken, so a code that expires while waiting cannot be consumed.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, claims: oxshelf_core::access::sign_in_code::Claims) -> oxshelf_core::DomainResult<()> {
+    /// let committed = repo.redeem_sign_in_code(claims, || 100).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn redeem_sign_in_code(
+        &self,
+        claims: crate::access::sign_in_code::Claims,
+        now: impl FnOnce() -> u64 + Send,
+    ) -> DomainResult<Option<u64>> {
+        let id = claims.user_id();
+        let mut tx = self.begin_domain().await?;
+        match self.lock_account(&mut tx, id).await {
+            Ok(_) => {}
+            Err(DomainError::NotFound | DomainError::Forbidden) => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        let epoch = self.security_epoch_on(&mut tx, id).await?;
+        if now() >= claims.expires_at() || epoch != claims.epoch() {
+            return Ok(None);
+        }
+        let next = epoch
+            .checked_add(1)
+            .ok_or_else(|| sqlx::Error::Protocol("security epoch overflow".into()))?;
+        crate::settings::SettingsRepo::new(self)
+            .set_on(&mut tx, &security_epoch_key(id), &serde_json::json!(next))
+            .await?;
+        tx.commit().await?;
+        Ok(Some(next))
+    }
+
     // Callers hold the account row lock for the lifetime of the transaction.
     pub(crate) async fn security_epoch_on(&self, db: &mut DbConn, id: u32) -> sqlx::Result<u64> {
         let settings = self.table("settings");

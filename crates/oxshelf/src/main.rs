@@ -75,6 +75,7 @@ async fn run(arguments: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     config.validate_server_transport()?;
     let _telemetry = oxshelf::init_telemetry(&config)?;
     let (database, _) = oxshelf::boot_database(&config).await?;
+    oxshelf::validate_server_auth(&config, &database).await?;
     if let Some(warning) = oxshelf::startup_mfa_warning(&config, &database).await {
         eprintln!("{warning}");
     }
