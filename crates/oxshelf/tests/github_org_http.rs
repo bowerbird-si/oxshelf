@@ -880,6 +880,71 @@ async fn github_only_code_is_revoked_by_every_password_write() -> Result<()> {
 }
 
 #[tokio::test]
+async fn invites_and_admin_self_edits_advance_the_epoch_and_keep_the_editing_session() -> Result<()> {
+    live(|fixture| async move {
+        let repo = &fixture.repo;
+        let epoch = |id: u32| async move {
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                repo.external_session_candidate(id, None)
+                    .await?
+                    .ok_or("missing account")?
+                    .security_epoch(),
+            )
+        };
+        let admin = repo.user_context(1).await?;
+        let invited = repo
+            .create_user(
+                &admin,
+                &UserInput {
+                    name: "Jane Van Placeholder",
+                    email: "invited-placeholder@example.test",
+                    password: None,
+                    role_ids: &[],
+                },
+            )
+            .await?;
+        let invite = repo.create_invite(&admin, invited.id).await?;
+        let before = epoch(invited.id).await?;
+        assert!(repo.consume_invite(&invite, "invited-placeholder-pass").await?);
+        assert_eq!(
+            epoch(invited.id).await?,
+            before + 1,
+            "an accepted invitation writes a password"
+        );
+
+        let server = Server::start(&fixture, vec![], None, None).await?;
+        let mut client = server.client();
+        client.login_standard(ADMIN_EMAIL, ADMIN_PASS).await?.status(302);
+        let csrf = client.get("/settings/users/1").await?.token()?.to_owned();
+        let role_user = fixture.table("role_user");
+        let roles: Vec<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT role_id FROM {role_user} WHERE user_id=1"
+        )))
+        .fetch_all(&fixture.pool)
+        .await?;
+        let name = admin.user().name.clone();
+        let email = admin.user().email.clone();
+        let roles: Vec<String> = roles.iter().map(u32::to_string).collect();
+        let mut form = vec![
+            ("_token", csrf.as_str()),
+            ("_method", "PUT"),
+            ("name", name.as_str()),
+            ("email", email.as_str()),
+            ("password", "admin-self-edit-pass"),
+            ("password-confirm", "admin-self-edit-pass"),
+        ];
+        form.extend(roles.iter().map(|role| ("roles[]", role.as_str())));
+        let before = epoch(1).await?;
+        let saved = client.post_form("/settings/users/1", &form).await?;
+        assert_eq!(saved.location()?, "/settings/users");
+        assert_eq!(epoch(1).await?, before + 1);
+        client.get("/my-account/auth").await?.status(200);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn github_only_refuses_default_bookstack_credentials_until_operator_replacement() -> Result<()> {
     live(|fixture| async move {
         let users = fixture.table("users");

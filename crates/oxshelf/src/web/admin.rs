@@ -699,10 +699,12 @@ async fn users(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                             .as_deref()
                             .is_some_and(|fp| req.session.mfa.is_verified_for(user.id, fp));
                         let updated = repo.session_user_with_mfa(user.id, was_verified).await?;
+                        // The password write advanced the epoch by exactly one; any other advance ends this session.
+                        let expected_epoch = req.session.security_epoch.checked_add(1);
                         req.sign_in(
                             updated
                                 .as_ref()
-                                .filter(|user| user.security_epoch() == req.session.security_epoch),
+                                .filter(|user| Some(user.security_epoch()) == expected_epoch),
                         );
                         if let (Some(old), Some(new_fp)) =
                             (old_fp.as_deref(), req.session.fingerprint.as_deref())

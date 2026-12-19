@@ -480,7 +480,7 @@ This document describes the security boundaries, threats, and mitigations for `o
     - Redemption locks the account row, checks the expiry again, and compares and bumps the epoch with a
       checked increment in one transaction. The code therefore works once, even from two sessions at once,
       and the user's other sessions end. MFA still applies.
-    - Every password write (reset, admin replacement, `create-admin --initial`, self-service change) and every
+    - Every password write (reset, accepted invitation, admin replacement, `create-admin --initial`, self-service change) and every
       MFA reset also advances the epoch, so changing a credential revokes the account's outstanding codes.
     - The route and the command exist only in GitHub-only mode. The code carries the full 256-bit tag, and the form is throttled.
   - **Default credentials:** GitHub-only mode refuses to start while BookStack's seeded administrator account still accepts BookStack's default password, so turning the mode off later can't revive a known credential.

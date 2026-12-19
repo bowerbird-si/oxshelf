@@ -451,7 +451,7 @@ BookStack has no such feature. Without the new keys, GitHub sign-in behaves exac
   - `POST /login/code` (CSRF, throttle scope `sign-in-code`) verifies the code. Under the account lock, it
     checks the expiry again, compares the epoch and bumps it, then signs in through `LoginService` with the
     method `sign_in_code`. MFA applies.
-  - Every password write (reset, admin replacement, `create-admin --initial`, self-service change) advances
+  - Every password write (reset, accepted invitation, admin replacement, `create-admin --initial`, self-service change) advances
     the security epoch in its transaction, so it revokes outstanding codes. A self-service change rebinds
     the current session to the new epoch.
   - It exists only in GitHub-only mode: otherwise the route answers `404` and the command refuses. It skips the

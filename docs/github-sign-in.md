@@ -197,9 +197,9 @@ signs anyone in.
 
 Passwords already stored on accounts stay in the database, but nothing signs anyone in with them while the
 mode is on. A signed-in member can still change their own password, which asks for the current one.
-Admins can still create an account by hand. The form asks for a password, which is just as unusable; the
-person signs in once with a [sign-in code](#the-way-back-in-sign-in-codes) and connects GitHub on "My
-account".
+Admins can't create accounts by hand in this mode: new accounts come only from `GITHUB_AUTO_REGISTER` at a
+member's first sign-in. An existing account without GitHub connected gets in once with a
+[sign-in code](#the-way-back-in-sign-in-codes) and connects GitHub on "My account".
 Sessions from before the mode end at their next request when an organization list is set.
 
 ## When someone leaves

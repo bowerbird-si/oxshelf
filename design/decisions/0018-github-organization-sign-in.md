@@ -70,6 +70,7 @@ Startup validation fails closed. OxShelf refuses to start when any of these is w
 - **`GITHUB_LOGIN_ONLY=true`** requires `AUTH_METHOD=standard`, an active GitHub driver, no other active
   social driver, and a valid `APP_KEY`, which the sign-in code (§7) needs.
 - **`GITHUB_ORG_RECHECK_MINUTES`** must be decimal digits for a number from 5 to 10080 (one week).
+  Surrounding whitespace is ignored, as for every setting.
 
 `GITHUB_LOGIN_ONLY` without `GITHUB_ALLOWED_ORGS` is allowed. Only accounts that already linked GitHub can
 then sign in, plus anyone at all when `GITHUB_AUTO_REGISTER=true`. OxShelf logs a startup warning for that
@@ -288,9 +289,10 @@ route would only add surface.
 - **One use.** Bumping the epoch makes the code single use and ends the user's other sessions. Codes
   issued at the same epoch are siblings: redeeming one invalidates the rest. A code consumed by a login
   that then fails after the commit is spent; the operator runs the command again.
-- **Revocation.** Every password write advances the epoch in the same transaction: a reset, an admin
-  replacing it, `bookstack:create-admin --initial`, and a member changing their own (whose current session
-  is rebound to the new epoch). So do an MFA reset and a redeemed code. Each one revokes the account's
+- **Revocation.** Every password write advances the epoch in the same transaction: a reset, an accepted
+  invitation, an admin replacing it, `bookstack:create-admin --initial`, and a member changing their own.
+  The session that made the change, on "My account" or an admin's own user page, is rebound to the new
+  epoch. So do an MFA reset and a redeemed code. Each one revokes the account's
   outstanding codes.
 - **MFA.** If the device is lost, the operator runs `bookstack:reset-mfa` first. If the user's role
   requires MFA and they have none, enrolment ends the pending login, as it does for every sign-in method,

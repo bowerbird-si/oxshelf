@@ -843,6 +843,9 @@ impl Repository {
             .bind(user)
             .execute(&mut *tx)
             .await?;
+        if hash.is_some() {
+            self.advance_security_epoch_on(&mut tx, user).await?;
+        }
         tx.commit().await?;
         Ok(true)
     }

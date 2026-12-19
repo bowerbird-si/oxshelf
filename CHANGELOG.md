@@ -28,9 +28,10 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ### Changed
 
-- Every password write (a reset, an administrator replacing it, `bookstack:create-admin --initial`, a
-  member changing their own) now advances the account's security epoch, which also revokes outstanding
-  sign-in codes. Other sessions already ended on a password change; a member's own session stays signed in.
+- Every password write (a reset, an accepted invitation, an administrator replacing it,
+  `bookstack:create-admin --initial`, a member changing their own) now advances the account's security
+  epoch, which also revokes outstanding sign-in codes. Other sessions already ended on a password change;
+  the session that made the change stays signed in.
 
 ## [0.3.1] - 2026-12-18
 
