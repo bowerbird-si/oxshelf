@@ -90,13 +90,13 @@ pub enum RenderError {
         "{0}: part of this page is too large or too deeply nested for the HTML sanitizer, even after splitting; split long tables, lists or raw HTML blocks into smaller ones"
     )]
     TooLarge(String),
-    /// The page's raw HTML could not be sanitized reliably.
+    /// The page's HTML could not be sanitized to stable output.
     ///
     /// ~~~
     /// let _ = oxshelf_core::mirror::render::RenderError::Unsettled("guide.md".into());
     /// ~~~
     #[error(
-        "{0}: the raw HTML in this page is too malformed to sanitize reliably; close any unclosed tags and fix misnested ones"
+        "{0}: the HTML sanitizer could not produce a stable version of this page; close any unclosed tags, fix misnested ones, and split very long text, tables or raw HTML blocks"
     )]
     Unsettled(String),
     /// The sanitized result exceeded the page byte limit.
@@ -857,7 +857,30 @@ mod tests {
         assert!(matches!(&error, RenderError::Unsettled(file) if file == "guide.md"));
         assert_eq!(
             error.to_string(),
-            "guide.md: the raw HTML in this page is too malformed to sanitize reliably; close any unclosed tags and fix misnested ones"
+            "guide.md: the HTML sanitizer could not produce a stable version of this page; close any unclosed tags, fix misnested ones, and split very long text, tables or raw HTML blocks"
+        );
+    }
+
+    #[test]
+    fn mirror_refuses_batched_text_that_changes_on_read() {
+        const LIMIT: usize = 1_048_576;
+        // The Markdown renderer terminates the raw HTML block with a newline.
+        let body = format!("<p>Intro</p>x&amp;<!--gap-->\u{feff}{}", "a".repeat(LIMIT - 4));
+        let result = prepare("notes/guide.md", &body, None).and_then(|page| {
+            rewrite(
+                "notes/guide.md",
+                "",
+                &page,
+                &FolderIndex::default(),
+                &BaseUrls::default(),
+                |_| None,
+                &mut LinkReport::default(),
+            )
+        });
+        let error = result.expect_err("the sanitized fragment must change on read");
+        assert!(
+            matches!(&error, RenderError::Unsettled(file) if file == "notes/guide.md"),
+            "{error}"
         );
     }
 

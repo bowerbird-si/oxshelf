@@ -167,7 +167,7 @@ async fn mirror_reports_the_file_with_unstable_html() -> Result<(), Box<dyn std:
     let stderr = String::from_utf8_lossy(&failure.stderr);
     assert_eq!(failure.status.code(), Some(1), "{stderr}");
     assert!(
-        stderr.contains("draft.md: the raw HTML in this page is too malformed to sanitize reliably; close any unclosed tags and fix misnested ones"),
+        stderr.contains("draft.md: the HTML sanitizer could not produce a stable version of this page; close any unclosed tags, fix misnested ones, and split very long text, tables or raw HTML blocks"),
         "{stderr}"
     );
     Ok(())

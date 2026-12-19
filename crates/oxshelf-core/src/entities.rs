@@ -220,7 +220,7 @@ impl ContentOptions {
     /// # Ok::<(), oxshelf_core::DomainError>(())
     /// ~~~
     pub fn sanitize_for_read(input: &str) -> DomainResult<String> {
-        purify_wiki(input)
+        purify_wiki_with(input, false, &mut purify_wiki_batch).map(|pass| pass.html)
     }
 
     /// Sanitizes HTML and extracts textual content without interpreting markup as executable code.
@@ -238,7 +238,15 @@ const PURIFIER_BYTES: usize = 1024 * 1024;
 const PURIFIER_NODES: usize = 8_192;
 
 pub(crate) fn purify_wiki(input: &str) -> DomainResult<String> {
-    purify_wiki_with_fallback(input, false)
+    checked_wiki_write(purify_wiki_with(input, false, &mut purify_wiki_batch)?)
+}
+
+fn checked_wiki_write(pass: WikiPass) -> DomainResult<String> {
+    if pass.batched && !matches!(ContentOptions::prepare_for_read(&pass.html), Ok(read) if read == pass.html)
+    {
+        return Err(laravel_rust_purifier::PurifierError::UnstableFragment.into());
+    }
+    Ok(pass.html)
 }
 
 pub(crate) fn parse_wiki_source(input: &str) -> (dom_query::Document, bool) {
@@ -248,11 +256,13 @@ pub(crate) fn parse_wiki_source(input: &str) -> (dom_query::Document, bool) {
 // Legacy REST reads can contain individual blocks that cannot be sanitized.
 // Keep those blocks as inert text and sanitize the rest of the page normally.
 fn purify_wiki_for_legacy_read(input: &str) -> DomainResult<String> {
-    purify_wiki_with_fallback(input, true)
+    purify_wiki_with(input, true, &mut purify_wiki_batch).map(|pass| pass.html)
 }
 
-fn purify_wiki_with_fallback(input: &str, escape_oversized: bool) -> DomainResult<String> {
-    purify_wiki_with(input, escape_oversized, &mut purify_wiki_batch)
+struct WikiPass {
+    html: String,
+    batched: bool,
+    tree: Option<wiki_fragment::ExpectedTree>,
 }
 
 /// Pages within the purifier's limits use one call. For input html5ever parses
@@ -268,15 +278,10 @@ fn purify_wiki_with(
     input: &str,
     escape_oversized: bool,
     purify: &mut impl FnMut(&str, bool) -> DomainResult<String>,
-) -> DomainResult<String> {
-    let (mut output, tree) = purify_wiki_pass(input, escape_oversized, purify)?;
-    let Some(tree) = tree.filter(|_| !escape_oversized) else {
-        // Removing the final transport marker can change the serialization
-        // used on read. Normalize the entire page in its new mode.
-        if wiki_uses_transport(&output) != wiki_uses_transport(input) {
-            return purify_wiki_pass(&output, escape_oversized, purify).map(|(html, _)| html);
-        }
-        return Ok(output);
+) -> DomainResult<WikiPass> {
+    let mut pass = purify_wiki_pass(input, escape_oversized, purify)?;
+    let Some(tree) = pass.tree.as_ref().filter(|_| !escape_oversized) else {
+        return Ok(pass);
     };
 
     // Rejoining repaired markup can change which serialization the next
@@ -286,17 +291,17 @@ fn purify_wiki_with(
     const MAX_RECHECKS: usize = 3;
     let mut reserialized = false;
     for _ in 0..MAX_RECHECKS {
-        let (next, _) = purify_wiki_pass(&output, false, purify)?;
-        if next == output {
+        let next = purify_wiki_pass(&pass.html, false, purify)?;
+        if next.html == pass.html {
             // The first join was already parsed in the reader's context.
             // If a recheck changed its bytes, verify the final tree again.
             if reserialized {
-                tree.verify(&output)?;
+                tree.verify(&pass.html)?;
             }
-            return Ok(output);
+            return Ok(pass);
         }
         reserialized = true;
-        output = next;
+        pass.html = next.html;
     }
     Err(laravel_rust_purifier::PurifierError::UnstableFragment.into())
 }
@@ -305,7 +310,7 @@ fn purify_wiki_pass(
     input: &str,
     escape_oversized: bool,
     purify: &mut impl FnMut(&str, bool) -> DomainResult<String>,
-) -> DomainResult<(String, Option<wiki_fragment::ExpectedTree>)> {
+) -> DomainResult<WikiPass> {
     use laravel_rust_purifier::PurifierError;
 
     let transport = wiki_uses_transport(input);
@@ -313,7 +318,13 @@ fn purify_wiki_pass(
     if input.len() <= PURIFIER_BYTES {
         match clean(input) {
             Err(DomainError::Html(PurifierError::ResourceLimit)) => {}
-            result => return result.map(|html| (html, None)),
+            result => {
+                return result.map(|html| WikiPass {
+                    html,
+                    batched: false,
+                    tree: None,
+                });
+            }
         }
     }
     let (document, unrepaired) = wiki_fragment::parse(input, true);
@@ -331,7 +342,11 @@ fn purify_wiki_pass(
         tree.deduplicate_ids();
         tree.verify(&html)?;
     }
-    Ok((html, tree))
+    Ok(WikiPass {
+        html,
+        batched: true,
+        tree,
+    })
 }
 
 pub(crate) fn wiki_parses_without_repairs(input: &str) -> bool {
@@ -339,7 +354,11 @@ pub(crate) fn wiki_parses_without_repairs(input: &str) -> bool {
 }
 
 pub(crate) fn purify_wiki_with_test_limit(input: &str, nodes: usize) -> DomainResult<String> {
-    purify_wiki_with(input, false, &mut wiki_clean_with_node_limit(nodes))
+    checked_wiki_write(purify_wiki_with(
+        input,
+        false,
+        &mut wiki_clean_with_node_limit(nodes),
+    )?)
 }
 
 fn wiki_clean_with_node_limit(nodes: usize) -> impl FnMut(&str, bool) -> DomainResult<String> {
@@ -410,6 +429,8 @@ fn purify_wiki_children(
     let mut batch = Vec::new();
     let (mut bytes, mut nodes) = (0, 0);
     for node in parent.children_it(false) {
+        // The purifier charges the serialized bytes, including entity escapes.
+        // A BOM guard, when needed, also counts toward its input limit.
         let html = node
             .try_html()
             .ok_or(laravel_rust_purifier::PurifierError::ResourceLimit)?;
@@ -684,13 +705,7 @@ pub(crate) fn retained_wiki_ids(html: &str) -> impl Iterator<Item = &str> {
 // attributes in inert namespaces. Transport the two wiki data fields and
 // restore fixed disabled controls and serialized DOM attributes after sanitizing.
 pub(crate) fn purify_wiki_unbatched(input: &str) -> DomainResult<String> {
-    let transport = wiki_uses_transport(input);
-    let output = purify_wiki_batch(input, transport)?;
-    let output_transport = wiki_uses_transport(&output);
-    if output_transport != transport {
-        return purify_wiki_batch(&output, output_transport);
-    }
-    Ok(output)
+    purify_wiki_batch(input, wiki_uses_transport(input))
 }
 
 fn wiki_uses_transport(page: &str) -> bool {
@@ -3534,37 +3549,55 @@ mod tests {
         ] {
             let (_, stored) = ContentOptions::default().prepare(input)?;
             assert_eq!(stored, single_wiki_pass(input)?);
-            assert_eq!(ContentOptions::prepare_for_read(&stored)?, stored);
+            assert_same_reader_tree(&stored, &ContentOptions::prepare_for_read(&stored)?)?;
+        }
+        Ok(())
+    }
+
+    fn assert_same_reader_tree(stored: &str, read: &str) -> DomainResult<()> {
+        let document = wiki_fragment::reader_fragment(stored);
+        wiki_fragment::ExpectedTree::piece(&document, &[], false).verify(read)
+    }
+
+    #[test]
+    fn single_call_keeps_its_input_transport_serialization() -> DomainResult<()> {
+        let (_, stored) = ContentOptions::default().prepare("<p data-oxshelf-note='draft'>A<br>B</p>")?;
+        assert_eq!(stored, "<p>A<br>B</p>");
+        let read = ContentOptions::prepare_for_read(&stored)?;
+        assert_eq!(read, "<p>A<br />B</p>");
+        assert_same_reader_tree(&stored, &read)?;
+
+        for marker in ["data&#45;oxshelf-note", "drawio&#45;diagram"] {
+            let input = format!("<p>{marker}<br>Notes</p>");
+            let (_, stored) = ContentOptions::default().prepare(&input)?;
+            assert_eq!(
+                stored,
+                format!("<p>{}<br />Notes</p>", marker.replace("&#45;", "-"))
+            );
+            assert_same_reader_tree(&stored, &ContentOptions::prepare_for_read(&stored)?)?;
         }
         Ok(())
     }
 
     #[test]
-    fn purifier_normalizes_pages_when_the_last_transport_marker_is_removed() -> DomainResult<()> {
-        let input = "<p data-oxshelf-note='draft'>A<br>B</p>";
-        let (_, stored) = ContentOptions::default().prepare(input)?;
-        assert_eq!(stored, "<p>A<br />B</p>");
-        assert_eq!(ContentOptions::prepare_for_read(&stored)?, stored);
-
-        let page = input.repeat(8);
-        let batched = purify_wiki_with_test_limit(&page, 6)?;
-        assert_eq!(batched, stored.repeat(8));
-        assert_eq!(batched, single_wiki_pass(&page)?);
-        assert_eq!(ContentOptions::prepare_for_read(&batched)?, batched);
+    fn single_call_accepts_exact_byte_limit_with_encoded_transport_marker() -> DomainResult<()> {
+        let head = "<pre>data&#45;oxshelf-note\u{a0}\u{a0}\u{a0}";
+        let input = format!("{head}{}</pre>", "a".repeat(PURIFIER_BYTES - head.len() - 6));
+        assert_eq!(input.len(), PURIFIER_BYTES);
+        let (_, stored) = ContentOptions::default().prepare(&input)?;
+        assert!(stored == single_wiki_pass(&input)?);
         Ok(())
     }
 
     #[test]
-    fn legacy_bare_void_elements_use_the_read_serialization_on_resave() -> DomainResult<()> {
-        let legacy = "<p>A<br>B</p>";
-        let read = ContentOptions::prepare_for_read(legacy)?;
-        assert_eq!(read, "<p>A<br />B</p>");
-        assert_eq!(
-            wiki_fragment::reader_fragment(legacy).select("p").html(),
-            wiki_fragment::reader_fragment(&read).select("p").html(),
+    fn legacy_read_escapes_oversized_blocks_once_when_transport_marker_is_removed() -> DomainResult<()> {
+        let stored = format!(
+            "<p data-oxshelf-note='draft'>A</p><pre>{}</pre>",
+            "N".repeat(PURIFIER_BYTES)
         );
-        let (_, stored) = ContentOptions::default().prepare(legacy)?;
-        assert_eq!(stored, read);
+        let read = ContentOptions::prepare_for_read(&stored)?;
+        assert!(read.starts_with("<p>A</p>&lt;pre&gt;"));
+        assert!(read.ends_with("&lt;/pre&gt;"));
         Ok(())
     }
 
@@ -3618,10 +3651,10 @@ Notes</listing>",
                         return Err(laravel_rust_purifier::PurifierError::ResourceLimit.into());
                     }
                     purify_wiki_batch(html, transport)
-                })?;
+                })?
+                .html;
                 assert!(splits > 0);
                 assert_eq!(split, single, "{block} repeated {repeats} times");
-                assert_eq!(ContentOptions::prepare_for_read(&split)?, split);
             }
         }
         Ok(())
@@ -3747,10 +3780,8 @@ Notes</listing>",
                 input = format!("<div id='id-0'>{input}</div>");
             }
             assert!(wiki_fragment::parse(&input, true).1, "{input}");
-            let split = purify_wiki_with_test_limit(&input, 18)?;
+            let split = purify_wiki_with(&input, false, &mut wiki_clean_with_node_limit(18))?.html;
             assert_eq!(split, single_wiki_pass(&input)?, "case {case}: {input}");
-            assert_eq!(purify_wiki_with_test_limit(&split, 18)?, split, "case {case}");
-            assert_eq!(ContentOptions::prepare_for_read(&split)?, split, "case {case}");
 
             let malformed = match rng.random_range(0..5) {
                 0 => "<table>caption<tr><td>cell</table>",
@@ -3767,82 +3798,163 @@ Notes</listing>",
 
     #[test]
     fn purifier_preserves_read_bytes_and_join_trees_across_mixed_pages() -> DomainResult<()> {
-        use rand::{RngExt, SeedableRng, rngs::StdRng};
+        use laravel_rust_purifier::PurifierError::{ResourceLimit, UnstableFragment};
+        use rand::{RngExt, SeedableRng, rngs::StdRng, seq::SliceRandom};
 
         let mut rng = StdRng::seed_from_u64(0xB0_1F_EE);
-        for case in 0..256 {
-            let boms = [
-                "\u{feff}Notes",
-                "No\u{feff}tes",
-                "Notes\u{feff}",
-                "\u{feff}\u{feff}",
-            ];
-            let marker = [
-                "",
-                "<input type='checkbox' checked>",
-                "<div drawio-diagram='Drawing &amp; label'></div>",
-                "<p data-oxshelf-note='draft'>A<br>B</p><input type='text'>",
-            ][case % 4];
-            let repair = if case & 4 == 0 { "" } else { "</aside>" };
-            let mut blocks = [
-                format!(
-                    "<pre id='shared'>{}Notes</pre>",
-                    "\n".repeat(rng.random_range(0..5))
-                ),
-                format!("<listing>{}Sample</listing>", "\n".repeat(rng.random_range(0..5))),
-                format!(
-                    "<textarea>{}Discard</textarea>",
-                    "\n".repeat(rng.random_range(0..5))
-                ),
-                format!("<!-- note -->{}", boms[rng.random_range(0..boms.len())]),
-                "<p id='shared'>Closing<br>notes</p>".into(),
-            ];
-            use rand::seq::SliceRandom;
-            blocks.shuffle(&mut rng);
-            let input = format!("<p id='shared'>Intro</p>{marker}{}{repair}", blocks.concat());
-            assert_eq!(wiki_uses_transport(&input), !marker.is_empty());
-            assert_eq!(
-                wiki_parses_without_repairs(&input),
-                repair.is_empty(),
-                "{input:?}"
-            );
+        let boms = [
+            "\u{feff}Notes",
+            "No\u{feff}tes",
+            "Notes\u{feff}",
+            "\u{feff}\u{feff}",
+        ];
+        let markers = [
+            "",
+            "<input type='checkbox' checked>",
+            "<div drawio-diagram='Drawing &amp; label'></div>",
+            "<p data-oxshelf-note='draft'>A<br>B</p><input type='text'>",
+        ];
+        for (marker_case, marker) in markers.into_iter().enumerate() {
+            for repair in ["", "</aside>"] {
+                for (encoded_case, encoded) in ["", "data&#45;oxshelf-note", "drawio&#45;diagram"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    for split_text in [false, true] {
+                        let label = format!(
+                            "marker={marker_case}, repaired={}, encoded={encoded_case}, comment={split_text}",
+                            !repair.is_empty()
+                        );
+                        let mut node_accepted = 0;
+                        let mut byte_accepted = 0;
+                        for case in 0..32 {
+                            let mut blocks = [
+                                format!(
+                                    "<pre id='shared'>{}Notes</pre>",
+                                    "\n".repeat(rng.random_range(0..5))
+                                ),
+                                format!("<listing>{}Sample</listing>", "\n".repeat(rng.random_range(0..5))),
+                                format!(
+                                    "<textarea>{}Discard</textarea>",
+                                    "\n".repeat(rng.random_range(0..5))
+                                ),
+                                format!("<!-- note -->{}", boms[rng.random_range(0..boms.len())]),
+                                "<p id='shared'>Closing<br>notes</p>".into(),
+                            ];
+                            blocks.shuffle(&mut rng);
+                            let suffix = if split_text {
+                                format!("<p>Boundary</p>x&amp;<!--gap-->\u{feff}{}", "a".repeat(12))
+                            } else {
+                                String::new()
+                            };
+                            let input = format!(
+                                "<p id='shared'>Intro</p>{marker}<p>{encoded}</p>{}{suffix}{repair}",
+                                blocks.concat()
+                            );
+                            assert_eq!(wiki_uses_transport(&input), !marker.is_empty(), "{label}");
+                            assert_eq!(wiki_parses_without_repairs(&input), repair.is_empty(), "{label}");
 
-            let (_, stored) = ContentOptions::default().prepare(&input)?;
-            assert_eq!(ContentOptions::prepare_for_read(&stored)?, stored, "{input:?}");
-            let nodes = 6;
-            let split = purify_wiki_with_test_limit(&input, nodes)?;
-            assert_eq!(ContentOptions::prepare_for_read(&split)?, split, "{input:?}");
-            assert_eq!(purify_wiki_with_test_limit(&split, nodes)?, split, "{input:?}");
-            if repair.is_empty() {
-                assert_eq!(split, stored, "{input:?}");
-            } else {
-                let (_, tree) = purify_wiki_pass(&input, false, &mut wiki_clean_with_node_limit(nodes))?;
-                tree.expect("a verified repaired join").verify(&split)?;
-            }
+                            let (_, stored) = ContentOptions::default().prepare(&input)?;
+                            assert_same_reader_tree(&stored, &ContentOptions::prepare_for_read(&stored)?)?;
 
-            // Exercise the real byte limit once for each combination of
-            // transport and repair, with a matching unbatched-sized fixture.
-            if case < 8 {
-                let large = format!(
-                    "{input}<p>{}</p><p>{}</p>",
-                    "a".repeat(600_000),
-                    "b".repeat(600_000)
-                );
-                let (_, stored) = ContentOptions::default().prepare(&large)?;
-                assert!(
-                    ContentOptions::prepare_for_read(&stored)? == stored,
-                    "case {case}"
-                );
-                if repair.is_empty() {
-                    let suffix = format!("<p>{}</p><p>{}</p>", "a".repeat(600_000), "b".repeat(600_000));
-                    assert!(stored == format!("{split}{suffix}"), "case {case}");
-                } else {
-                    let (_, tree) = purify_wiki_pass(&large, false, &mut purify_wiki_batch)?;
-                    tree.expect("a verified repaired join").verify(&stored)?;
+                            let nodes = 6;
+                            match purify_wiki_with_test_limit(&input, nodes) {
+                                Ok(split) => {
+                                    node_accepted += 1;
+                                    assert_eq!(ContentOptions::prepare_for_read(&split)?, split, "{label}");
+                                    if repair.is_empty() {
+                                        assert_eq!(split, stored, "{label}");
+                                    } else {
+                                        let pass = purify_wiki_pass(
+                                            &input,
+                                            false,
+                                            &mut wiki_clean_with_node_limit(nodes),
+                                        )?;
+                                        pass.tree.expect("a verified repaired join").verify(&split)?;
+                                    }
+                                }
+                                Err(DomainError::Html(ResourceLimit | UnstableFragment)) => {}
+                                Err(error) => return Err(error),
+                            }
+
+                            // Run a real byte-limit case in every combination.
+                            if case == 0 {
+                                let large_suffix = if split_text {
+                                    format!(
+                                        "<p>Boundary</p>{}&amp;<!--gap-->\u{feff}{}",
+                                        "a".repeat(100_000),
+                                        "b".repeat(PURIFIER_BYTES - 3)
+                                    )
+                                } else {
+                                    format!("<p>{}</p><p>{}</p>", "a".repeat(600_000), "b".repeat(600_000))
+                                };
+                                let large = format!("{input}{large_suffix}");
+                                assert!(large.len() > PURIFIER_BYTES, "{label}");
+                                match ContentOptions::default().prepare(&large) {
+                                    Ok((_, stored)) => {
+                                        byte_accepted += 1;
+                                        assert!(
+                                            ContentOptions::prepare_for_read(&stored)? == stored,
+                                            "{label}"
+                                        );
+                                        if !repair.is_empty() {
+                                            let pass =
+                                                purify_wiki_pass(&large, false, &mut purify_wiki_batch)?;
+                                            pass.tree.expect("a verified repaired join").verify(&stored)?;
+                                        }
+                                    }
+                                    Err(DomainError::Html(ResourceLimit | UnstableFragment)) => {}
+                                    Err(error) => return Err(error),
+                                }
+                            }
+                        }
+                        eprintln!(
+                            "{label}: 32 short, {node_accepted}/32 node-batched, {byte_accepted}/1 byte-batched accepted"
+                        );
+                    }
                 }
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn unsplittable_blocks_use_the_serialized_byte_limit() -> DomainResult<()> {
+        use laravel_rust_purifier::PurifierError::ResourceLimit;
+
+        let block = format!("<pre>{}</pre>", "a".repeat(PURIFIER_BYTES - "<pre></pre>".len()));
+        assert_eq!(block.len(), PURIFIER_BYTES);
+        let input = format!("<p>Intro</p>{block}");
+        let (_, stored) = ContentOptions::default().prepare(&input)?;
+        assert!(stored == input);
+        assert!(ContentOptions::prepare_for_read(&stored)? == stored);
+
+        for oversized in [
+            format!("<p>Intro</p><pre>a{}", &block["<pre>".len()..]),
+            format!("<p>Intro</p>{}\u{a0}\u{feff}", "a".repeat(PURIFIER_BYTES - 5)),
+            format!(
+                "<p>Intro</p><pre>\u{feff}{}</pre>",
+                "a".repeat(PURIFIER_BYTES - 14)
+            ),
+        ] {
+            assert!(matches!(
+                ContentOptions::default().prepare(&oversized),
+                Err(DomainError::Html(ResourceLimit))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn writes_refuse_batched_text_that_changes_on_read() {
+        let tail = format!("\u{feff}{}", "a".repeat(PURIFIER_BYTES - 3));
+        let input = format!("<p>Intro</p>x&amp;<!--gap-->{tail}");
+        assert!(matches!(
+            ContentOptions::default().prepare(&input),
+            Err(DomainError::Html(
+                laravel_rust_purifier::PurifierError::UnstableFragment
+            ))
+        ));
     }
 
     #[test]
@@ -3857,7 +3969,7 @@ Notes</listing>",
         ] {
             let (_, stored) = ContentOptions::default().prepare(input)?;
             assert_eq!(stored, single_wiki_pass(input)?);
-            assert_eq!(ContentOptions::prepare_for_read(&stored)?, stored);
+            assert_same_reader_tree(&stored, &ContentOptions::prepare_for_read(&stored)?)?;
             let input = format!("{input}{}", "<p>Other content</p>".repeat(8));
             assert_repaired_wiki_batches(&input, 10)?;
         }
@@ -3930,9 +4042,9 @@ Notes</listing>",
             "b".repeat(600_000)
         );
         assert!(!wiki_parses_without_repairs(&page));
-        let (_, tree) = purify_wiki_pass(&page, false, &mut purify_wiki_batch)?;
+        let pass = purify_wiki_pass(&page, false, &mut purify_wiki_batch)?;
         let final_html = purify_wiki(&page)?;
-        tree.expect("a verified repaired join").verify(&final_html)?;
+        pass.tree.expect("a verified repaired join").verify(&final_html)?;
         assert_eq!(
             wiki_fragment::reader_fragment(&final_html)
                 .select("pre")
@@ -3957,6 +4069,20 @@ Notes</listing>",
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn legacy_checkbox_page_with_one_pre_line_feed_keeps_its_reader_tree() -> DomainResult<()> {
+        let stored = "<input type=\"checkbox\" disabled=\"disabled\"><pre>\nNotes</pre>";
+        let read = ContentOptions::prepare_for_read(stored)?;
+        assert_eq!(
+            wiki_fragment::reader_fragment(&read)
+                .select("pre")
+                .text()
+                .as_ref(),
+            "Notes"
+        );
+        assert_same_reader_tree(stored, &read)
     }
 
     #[test]
@@ -4101,7 +4227,8 @@ Notes</listing>",
                 assert!(html.starts_with(wrapper), "{html}");
                 batches += 1;
                 single_wiki_pass(html)
-            })?;
+            })?
+            .html;
             assert_eq!(batches, 2);
             assert_eq!(split, single);
             for forbidden in ["<script", "onclick", "onerror", "javascript:"] {

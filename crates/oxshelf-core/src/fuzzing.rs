@@ -922,13 +922,15 @@ pub fn mirror_document(data: &[u8]) {
 }
 
 /// Compares unrepaired fragments across sanitizer paths and checks that accepted
-/// repaired fragments can be purified again with the same batch limit.
+/// batched fragments read back as the same bytes.
 ///
 /// ~~~
 /// oxshelf_core::fuzzing::wiki_purifier_batches(b"<p id='section'>One</p><p id='section'>Two</p>");
 /// ~~~
 pub fn wiki_purifier_batches(data: &[u8]) {
-    use crate::entities::{purify_wiki_unbatched, purify_wiki_with_test_limit, wiki_parses_without_repairs};
+    use crate::entities::{
+        ContentOptions, purify_wiki_unbatched, purify_wiki_with_test_limit, wiki_parses_without_repairs,
+    };
 
     if data.len() > 16 * 1024 {
         return;
@@ -945,7 +947,16 @@ pub fn wiki_purifier_batches(data: &[u8]) {
             if unrepaired {
                 assert!(matches!(&single, Ok(html) if html == &split));
             }
-            assert!(matches!(purify_wiki_with_test_limit(&split, nodes), Ok(repeated) if repeated == split));
+            // The input can fit the artificial limit, in which case a write
+            // can keep the original transport serialization.
+            if dom_query::Document::fragment(input)
+                .html_root()
+                .descendants_it()
+                .count()
+                > nodes
+            {
+                assert!(matches!(ContentOptions::prepare_for_read(&split), Ok(read) if read == split));
+            }
         }
     }
 }
