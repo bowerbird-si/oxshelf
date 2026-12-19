@@ -396,7 +396,7 @@ This document describes the security boundaries, threats, and mitigations for `o
 - **Risk:**
   - Crafted inputs reaching OxShelf's custom parsers (legacy Laravel MFA envelopes, search queries, `{{@id}}` page includes, cross-links, ZIP import archives, HTTP `Range`/MIME headers, REST listing queries, SSR URL allowlist patterns, IdP group-sync strings, and URL/redirect confinement helpers) could trigger panics, quadratic backtracking, or unbounded allocations.
 - **Mitigation:**
-  - All 17 untrusted parser boundaries (including PDF SVG sanitization in `svg_sanitizer`) have dedicated `libfuzzer-sys` fuzz targets in `fuzz/fuzz_targets/` with committed valid, boundary, and adversarial seed corpora in `fuzz/corpus/` replayed in CI (`crates/oxshelf-core/tests/fuzz_corpora.rs`), combined with `#![forbid(unsafe_code)]` and `clippy::unwrap_used`/`expect_used = "deny"`.
+  - All 20 untrusted parser boundaries (including PDF SVG sanitization in `svg_sanitizer`) have dedicated `libfuzzer-sys` fuzz targets in `fuzz/fuzz_targets/` with committed valid, boundary, and adversarial seed corpora in `fuzz/corpus/` replayed in CI (`crates/oxshelf-core/tests/fuzz_corpora.rs`), combined with `#![forbid(unsafe_code)]` and `clippy::unwrap_used`/`expect_used = "deny"`.
 
 ### T36. Embedded runtime asset extraction tampering and path escape (M8)
 
