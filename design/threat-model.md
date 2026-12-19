@@ -487,6 +487,44 @@ This document describes the security boundaries, threats, and mitigations for `o
   - **Default credentials:** GitHub-only mode refuses to start while BookStack's seeded administrator account still accepts BookStack's default password, so turning the mode off later can't revive a known credential.
   - **Fuzzing:** the membership, email and sign-in-code parsers have fuzz targets.
 
+### T40. Markdown folder mirror: hostile files, path escape, identity takeover, and read-only bypass (ADR 0017)
+
+- **Risk:**
+  - Anyone who can change the mirrored folder (every committer to a docs repository) controls page bodies,
+    raw HTML, front matter, link targets, file names and folder shape. Crafted files could inject script
+    (stored XSS), make the walk read outside the folder through symbolic links, `..` paths or a folder
+    swapped for a link mid-run, exhaust memory or time (huge files, YAML alias bombs, deep nesting, many
+    links or headings, pathological purifier input), or forge an identity key to take over or move
+    another page.
+  - Links could be rewritten to point at the wrong page, or a base URL option could produce `javascript:`
+    or credential-bearing URLs.
+  - A mirrored page edited through the web UI, REST API or MCP would silently diverge from its file, or be
+    overwritten on the next run; a forged request could try to bypass the read-only rule.
+  - A run that fails halfway could look successful to a timer.
+- **Mitigation:**
+  - The root is resolved to its real path once. The walk never follows a symbolic link; each file is opened,
+    checked to be a regular file whose real path is inside the root, and read once through a bounded read.
+    Links are resolved as strings against the walk's index and never open a file. No command is run and no
+    network request is made.
+  - Hard limits fail the run before any write: 2 MiB per Markdown file, 10,000 files, 256 MiB in total,
+    64 KiB of front matter, 1,024-byte paths, 17 folder levels. YAML goes through
+    `laravel-rust-yaml-core` with its alias, depth and size limits; front matter must also pass
+    `validate_frontmatter` (16 KiB, eight levels).
+  - Bodies always pass the wiki HTML purifier, whatever the content filtering setting, in whole-block
+    chunks within its per-call limits; generated IDs are restricted to the purifier's ID alphabet.
+  - Identity keys are namespaced (`id:` and `path:`), duplicates fail the run, and a record is matched at
+    most once. The mirror only touches entities recorded in its own tables, inside the one book it claimed;
+    claiming requires an existing, empty book whose permissions the operator set beforehand.
+  - Base URLs must be absolute `http`/`https` URLs without user information; joined URLs are re-checked and
+    still pass the purifier's scheme filter. Unresolved links lose their `href`.
+  - The read-only check sits in the permission layer used by every write path, before any administrator
+    shortcut; only the mirror's crate-private repository flag bypasses it. Tests cover each web, REST and
+    MCP write path.
+  - Each run plans fully before writing, holds a lease so runs never interleave, writes each step with its
+    record, and exits non-zero on any error after reporting what was applied.
+  - `mirror_document` and `mirror_front_matter` fuzz targets with committed corpora cover the front matter
+    splitter and YAML mapping, heading slugs and ID encoding, anchor rewriting and link resolution.
+
 ## 4. Residual risks and non-goals (M8 / v1 release scope)
 
 - M4 covers HTML/PDF/Markdown/Plaintext/ZIP exports, portable ZIP import, `laravel-rust-htmldiff` visual revision diffs, all 53 locales with guest auto-detection, the Visual Theme System (`themes/<APP_THEME>/`, modules, `/theme/{theme}/{path}`, `CustomHtmlHeadContentProvider`, `ViewBlock`), and `oxshelf theme-migrate --preflight`.
@@ -507,4 +545,8 @@ This document describes the security boundaries, threats, and mitigations for `o
   - Behaviour against the live GitHub API (SAML SSO, OAuth App restrictions, GitHub Apps) follows GitHub's documentation and is tested against a fake API until a live check on a private instance.
   - Anyone with shell access and `APP_KEY` can mint a sign-in code for any account. That is the same trust as database access.
   - The gate controls sign-in only. Guest access (`app-public`) and public image storage bypass it; a private wiki needs both off (ADR 0018 §9).
+- The Markdown folder mirror (T40, ADR 0017) trusts the operator's choice of folder and `--user`. Hard links
+  inside the folder are read like any regular file; operators should not mirror a folder that holds hard
+  links to files outside it. Mirrored content is as trustworthy as the repository's committers: the purifier
+  prevents script, not misleading text or links to external sites.
 - Operators remain responsible for TLS termination at the reverse proxy, configuring `DB_SSL_MODE=verify_identity` (or `verify_ca`) with `DB_SSL_CA` / `MYSQL_ATTR_SSL_CA` (or a verified private tunnel) for non-loopback database transport encryption, strong `APP_KEY` generation, S3 bucket policies when `s3` storage is enabled, `ALLOWED_SSR_HOSTS` scoping in internal networks, configuring trusted executables if `EXPORT_PDF_COMMAND`/`WKHTMLTOPDF` is opted into, filesystem permissions on `themes/` and storage directories, keeping `APP_KEY` secret and stable (it protects `mfa_values` and the SAML2 handoff), trusting their configured identity providers and directory servers, and leaving every `*_DUMP_USER_DETAILS` / `LDAP_DUMP_USER_GROUPS` flag off in production.

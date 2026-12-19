@@ -597,6 +597,39 @@ editor bundles and TinyMCE files described under M2 are no longer distributed.
 The `/licenses` page lists the editor bundle, Lucide, Livewire CSS, and Material
 Icons alongside the OxShelf and BookStack notices.
 
+## Markdown folder mirror (ADR 0017)
+
+`oxshelf mirror:markdown <folder> --book=<slug>` mirrors a local folder of Markdown files into one existing,
+empty book, one way. It is the first slice of Two-Way Git Sync (`GIN-5058`): no Git operation, credential,
+webhook or network request is involved, and keeping the folder current is the operator's job (for example
+`git pull` on a timer, then the mirror).
+
+- **Source of truth:** the files. A run brings the book in line with the folder: added, changed, renamed,
+  moved and deleted files are handled. A run over unchanged files writes nothing and creates no revision.
+- **Identity:** a front matter key (`id` by default, `--id-key`) when present, otherwise the relative path;
+  a rename without an id is recognised by identical file bytes.
+- **Hierarchy:** the folder is the book; first-level subfolders are chapters; deeper subfolders are folder
+  pages (their `README.md`, or a generated index) with their files as sub-pages; a `README.md` in the book
+  or a chapter is its first page.
+- **Content:** YAML front matter is removed from the body; `title`, `tags` and `status` map to the page
+  name, tags and workflow status; the rest is stored in the page's front matter column. Bodies render with
+  the Markdown editor's dialect, get GitHub-style heading IDs, and always pass the wiki HTML purifier.
+  Fenced `mermaid` blocks are drawn by the reader.
+- **Links:** relative links between mirrored files, fragments included, become permalinks to the mirrored
+  pages. Links to other files or outside the folder use `--files-url` / `--images-url` when given;
+  otherwise they lose their target and are reported. Nothing points at a wrong page.
+- **Read-only:** mirrored pages and chapters, and new content in a mirrored book, are refused through the
+  web UI, REST API (409) and MCP server with a message naming the source file. The page shows the file it
+  comes from. `oxshelf mirror:detach --book=<slug>` makes the content ordinary and editable again.
+- **Safety:** the walk never follows symbolic links, checks real-path containment and size limits, and
+  runs no command. Front matter and link handling have fuzz targets (T40).
+- **Report:** `--dry-run` prints the plan and writes nothing; every run reports created, updated, moved,
+  removed and unchanged entries and every unresolved link; errors exit non-zero (`--json` for machines).
+- **Storage:** additive `oxshelf_mirrors` and `oxshelf_mirror_entries` tables in the `oxshelf_migrations`
+  ledger on SQLite, PostgreSQL, MySQL and MariaDB.
+
 ## Deferred post-v2 work
 
-Two-Way Git Sync (`GIN-5058`) and 3rd-party wiki importers are deferred post-v2. CRDT multiplayer (`GIN-4916`) is canceled.
+Two-Way Git Sync (`GIN-5058`) and 3rd-party wiki importers are deferred post-v2. Its first slice, the one-way
+Markdown folder mirror (ADR 0017), is shipped; two-way sync, Git operations inside OxShelf, credentials and
+push webhooks remain deferred. CRDT multiplayer (`GIN-4916`) is canceled.
