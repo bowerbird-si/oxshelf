@@ -178,11 +178,16 @@ The folder becomes one book, so every relative link between its files can resolv
   rounds found faults in how the parts were joined, the last two after the design had been tightened. Package
   issue [#58](https://github.com/bowerbird-si/oxshelf/issues/58) tracks it, with the requirements those rounds
   produced, for its own design and review.
-- A stored page can exceed the sanitizer limits after a link rewrite, or when the purifier's transport
-  serialization is longer than the stored bytes. Page views, includes, headings, the knowledge graph and
-  HTML and plaintext exports return the sanitizer error, as in 0.3.2. REST page reads retry resource-limit
-  errors by purifying the source in fragments. Markdown export uses the stored Markdown or converts the stored
-  HTML directly. Package issue [#61](https://github.com/bowerbird-si/oxshelf/issues/61) tracks these cases.
+- Reads sanitize as 0.3.2 does: one purifier call, through `ContentOptions::prepare` or
+  `ContentOptions::sanitize_for_read`, which never writes. A stored page can still be over the limits when it
+  is read: link rewrites after a rename store without a size check, as in 0.3, and the serialization the
+  purifier measures can be longer than the stored bytes. Such a page reads as in 0.3.2: the page view, its
+  headings, the knowledge graph, page includes and the HTML and plain-text exports return an error; the REST
+  page read returns it sanitized in parts with the splitter 0.3 uses for large include sources; the Markdown
+  export converts the stored HTML. Showing such pages in parts on every surface was built for this release and
+  left out of it, because no test showed the split output stable for every position the splitter can choose.
+  Package issue [#61](https://github.com/bowerbird-si/oxshelf/issues/61) tracks both the rewrite and the
+  display. Tests pin the 0.3.2 behaviour.
 - Pages are stored as 0.3.1 stores them, with one exception: the line-feed fix below.
 - Transport and ordinary spelling. Pages with a checkbox, a diagram or a `data-oxshelf-` attribute are
   sanitized in transport mode, which writes void elements without a slash (`<br>`); other pages get the
@@ -192,11 +197,11 @@ The folder becomes one book, so every relative link between its files can resolv
   mode was tried and withdrawn, because it changed what 0.3.1 accepts and how it reads. A fix that
   switches modes in neither direction is tracked as package issue #57.
 - Transport mode puts back the line feed that HTML parsing drops straight after `<pre>` and `<listing>`, so
-  blank lines at the start of a code block survive saving, on pages of any size: the stored HTML and the HTML
-  that REST and MCP return keep them. Display paths that parse and serialize the page again (the reader's
-  heading projection, the knowledge graph, page includes) drop the first one because they do not write it
-  back. That is 0.3 behaviour, tracked as [#60](https://github.com/bowerbird-si/oxshelf/issues/60). The
-  mirror's own serializations put it back.
+  blank lines at the start of a code block survive saving: the stored HTML and the HTML that REST and MCP
+  return keep them. Display paths that parse and serialize the page again (the reader's heading projection,
+  the knowledge graph, page includes) drop the first one because they do not write it back. That is 0.3
+  behaviour, tracked as [#60](https://github.com/bowerbird-si/oxshelf/issues/60). The mirror's own
+  serializations put it back.
 - Pages stored by 0.3.1, each case with a test:
   - line feeds: a stored page with a checkbox, diagram or `data-oxshelf-` attribute reads with the same
     text and tree; blank lines that a 0.3.1 save had already dropped stay lost, and a single line feed

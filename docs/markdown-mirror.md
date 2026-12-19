@@ -380,8 +380,8 @@ first: it lists every page over the limits, each with its size, in one pass. Lar
 [#58](https://github.com/bowerbird-si/oxshelf/issues/58).
 
 A page that is already stored can still be over the limits, for example after renaming another page rewrote
-the links in it. OxShelf then shows it in parts: the text stays in order, but a block split in two loses its
-formatting after the split. Opening such a page in the editor can fail, as in 0.3
+the links in it. As in 0.3, the reader cannot show such a page and shows an error instead; the REST API
+returns it sanitized in parts, and a block split in two loses its formatting after the split
 ([#61](https://github.com/bowerbird-si/oxshelf/issues/61)).
 
 In raw HTML, a `<pre>` block that starts with a blank line is stored with it, but the reader can show the
