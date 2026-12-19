@@ -362,3 +362,128 @@ async fn mirror_exit_codes_distinguish_saved_changes_from_failed_runs()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn mirror_domain_lock_timeout_sqlite_exits_one() -> crate::common::Result {
+    let root = tempfile::tempdir()?;
+    let db = root.path().join("wiki.sqlite");
+    let pool = DbPool::connect(DbKind::Sqlite, &format!("sqlite://{}?mode=rwc", db.display()), 2).await?;
+    let prefix = TablePrefix::new("mirror_")?;
+    schema::migrate_db(&pool, &prefix).await?;
+    mirror_domain_lock_timeout(&pool, &prefix, root.path(), None, "database is locked").await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_MARIADB_URL"]
+async fn mirror_domain_lock_timeout_mariadb_exits_one() -> crate::common::Result {
+    use futures_util::FutureExt;
+    use std::panic::{AssertUnwindSafe, resume_unwind};
+
+    let root = tempfile::tempdir()?;
+    let url = url::Url::parse(&std::env::var("TEST_MARIADB_URL")?)?;
+    let prefix = TablePrefix::new(&format!("mir_{:016x}_", rand::random::<u64>()))?;
+    let fixture = crate::common::Fixture::connect(url.as_str(), prefix.clone()).await?;
+    fixture.install().await?;
+    let pool = DbPool::from(fixture.pool.clone());
+    let result = AssertUnwindSafe(async {
+        fixture.install_oxshelf().await?;
+        mirror_domain_lock_timeout(
+            &pool,
+            &prefix,
+            root.path(),
+            Some(&url),
+            "timed out acquiring the OxShelf domain lock",
+        )
+        .await
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = fixture.cleanup().await;
+    result.unwrap_or_else(|panic| resume_unwind(panic))?;
+    cleanup
+}
+
+async fn mirror_domain_lock_timeout(
+    pool: &DbPool,
+    prefix: &TablePrefix,
+    root: &Path,
+    mariadb: Option<&url::Url>,
+    message: &str,
+) -> crate::common::Result {
+    use oxshelf_core::db::query_scalar;
+    use sqlx::AssertSqlSafe;
+    use std::time::Duration;
+
+    let repo = Repository::new(pool.clone(), prefix.clone());
+    let actor = repo.user_context(1).await?;
+    repo.create_book(
+        &actor,
+        &ContainerInput {
+            name: "Manual",
+            ..Default::default()
+        },
+    )
+    .await?;
+    let folder = tempfile::tempdir()?;
+    std::fs::write(folder.path().join("guide.md"), "# Guide")?;
+    let path = folder.path().to_str().ok_or("non-UTF-8 fixture path")?;
+    let command = |dry_run: bool| -> crate::common::Result<tokio::process::Command> {
+        let mut command = mirror_command(root, &["mirror:markdown", path, "--book=manual"]);
+        command.env("DB_TABLE_PREFIX", prefix.as_str());
+        if let Some(url) = mariadb {
+            let decode = |value: &str| {
+                percent_encoding::percent_decode_str(value)
+                    .decode_utf8()
+                    .map(|value| value.into_owned())
+            };
+            command
+                .env("DB_CONNECTION", "mariadb")
+                .env_remove("DB_SOCKET")
+                .env("DB_HOST", url.host_str().ok_or("missing fixture DB host")?)
+                .env("DB_PORT", url.port().unwrap_or(3306).to_string())
+                .env("DB_DATABASE", decode(url.path().trim_start_matches('/'))?)
+                .env("DB_USERNAME", decode(url.username())?)
+                .env("DB_PASSWORD", decode(url.password().unwrap_or_default())?);
+        }
+        if dry_run {
+            command.args(["--dry-run", "--json"]);
+        }
+        let mut command = tokio::process::Command::from(command);
+        command.kill_on_drop(true);
+        Ok(command)
+    };
+    let lock = pool.begin_domain(prefix).await?;
+    // A preview under the same lock confirms that the contender can connect and plan.
+    let preview = tokio::time::timeout(Duration::from_secs(30), command(true)?.output()).await??;
+    assert!(
+        preview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&preview.stdout)?;
+    assert_eq!(report["pages"]["created"], 1);
+
+    // Keep the reservation until the CLI exhausts the database's lock wait.
+    let output = tokio::time::timeout(Duration::from_secs(60), command(false)?.output()).await??;
+    lock.rollback().await?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains(message), "{stderr}");
+    assert!(output.stdout.is_empty());
+
+    for table in ["oxshelf_mirrors", "oxshelf_mirror_entries"] {
+        let table = prefix.quoted_table(pool.kind(), table);
+        let count: i64 = query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+            .fetch_one(pool)
+            .await?;
+        assert_eq!(count, 0);
+    }
+    let table = prefix.quoted_table(pool.kind(), "entities");
+    let count: i64 = query_scalar(AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM {table} WHERE type IN ('page','chapter')"
+    )))
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(count, 0);
+    Ok(())
+}
