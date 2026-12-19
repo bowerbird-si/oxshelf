@@ -238,6 +238,11 @@ const sectionClass = 'mt-12 border-t pt-8';
 
     <div class="mx-auto flex w-full justify-center gap-12 xl:gap-16">
       <article :class="cn('w-full min-w-0', wide ? 'max-w-none flex-1' : 'max-w-measure')">
+        <p v-if="props.screen.mirror" class="mb-3 text-sm text-muted-foreground" data-mirror-source>
+          Mirrored from
+          <a v-if="props.screen.mirror.url" :href="props.screen.mirror.url" class="underline"><code>{{ props.screen.mirror.path }}</code></a>
+          <code v-else>{{ props.screen.mirror.path }}</code>
+        </p>
         <header class="mb-8">
           <div v-if="isDraft" class="mb-3">
             <Badge variant="warning" size="sm" dot>Draft</Badge>

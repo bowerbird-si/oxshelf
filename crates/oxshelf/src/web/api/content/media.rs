@@ -209,7 +209,7 @@ fn image_data_error(error: DomainError) -> ApiError {
     match error {
         DomainError::Invalid("not a supported image") => ApiError {
             status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            message: "Invalid non-image file type when streaming from storage.",
+            message: "Invalid non-image file type when streaming from storage.".into(),
             validation: None,
         },
         _ => error.into(),

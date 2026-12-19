@@ -140,7 +140,7 @@ fn not_found() -> ApiError {
 
 fn denied() -> ApiError {
     ApiError {
-        message: "You do not have permission to perform the requested action.",
+        message: "You do not have permission to perform the requested action.".into(),
         ..ApiError::status(StatusCode::FORBIDDEN)
     }
 }

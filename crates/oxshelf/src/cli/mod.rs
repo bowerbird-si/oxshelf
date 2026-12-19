@@ -9,7 +9,6 @@ use oxshelf_core::db::{DbBackend, DbPool, query, query_scalar};
 use oxshelf_core::{
     auth::UserContext,
     config::OxShelfConfig,
-    entities::ContentOptions,
     media::{ImageService, MediaStorage},
     notifications::{DigestCadence, NotificationManager},
     permissions::{JointPermissionBuilder, PermissionsUpdater},
@@ -40,6 +39,13 @@ const COMMANDS: &[(&str, &str, usize, usize)] = &[
         0,
     ),
     ("reindex-search", "", 0, 0),
+    (
+        "mirror:markdown",
+        "<folder> --book=<slug> [--user=<email>] [--id-key=<key>] [--files-url=<url>] [--images-url=<url>] [--allow-restricted-removal] [--dry-run] [--json]",
+        1,
+        1,
+    ),
+    ("mirror:detach", "--book=<slug>", 0, 0),
     (
         "search:reindex-embeddings",
         "[--batch-size=<n>] [-f] [--json]",
@@ -606,7 +612,19 @@ async fn run_console(
             &mut console.out,
         )?));
     }
-    let args = Args::parse(spec, rest)?;
+    let is_mirror = matches!(command, "mirror:markdown" | "mirror:detach");
+    let args = match Args::parse(spec, rest) {
+        Ok(args) => args,
+        Err(error) if is_mirror => {
+            writeln!(console.err, "{error}")?;
+            return Ok(2);
+        }
+        Err(error) => return Err(error),
+    };
+    if is_mirror && !args.has("book") {
+        writeln!(console.err, "--book is required")?;
+        return Ok(2);
+    }
     if command == "bookstack:install-module" {
         return module::install(config, root, &args, &mut console).await;
     }
@@ -630,9 +648,13 @@ async fn run_console(
         owned = config.database().connect(4).await?;
         &owned
     };
-    let repo = Repository::new(pool.clone(), config.table_prefix().clone())
-        .with_auth_options(config)
-        .with_content_options(ContentOptions::from_config(config));
+    let repo = crate::domain_repository::configure(
+        Repository::new(pool.clone(), config.table_prefix().clone()),
+        config,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            HttpEmbeddingProvider::from_config(config.embeddings()).is_some(),
+        )),
+    );
     let ctx = Context {
         config,
         root,
@@ -641,6 +663,7 @@ async fn run_console(
     };
 
     match command {
+        "mirror:markdown" | "mirror:detach" => return mirror(&ctx, command, &args, &mut console).await,
         "migrate" | "reindex-search" => {
             let baseline = schema::migrate_db(pool, config.table_prefix()).await?;
             if command == "migrate" {
@@ -860,6 +883,56 @@ async fn run_console(
             .await?;
         }
         _ => return Err(invalid("unknown command")),
+    }
+    Ok(0)
+}
+
+async fn mirror(ctx: &Context<'_>, command: &str, args: &Args<'_>, console: &mut Console<'_>) -> Result<u8> {
+    use oxshelf_core::mirror::apply::{self, Options};
+
+    let slug = args.value("book").ok_or_else(|| invalid("--book is required"))?;
+    let actor = if let Some(email) = args.value("user") {
+        let table = ctx.table("users");
+        let user: Option<u32> = query_scalar(AssertSqlSafe(format!(
+            "SELECT id FROM {table} WHERE email=? AND system_name IS NULL"
+        )))
+        .bind(email)
+        .fetch_optional(ctx.pool)
+        .await?;
+        let Some(id) = user else {
+            writeln!(console.err, "Unknown --user account")?;
+            return Ok(2);
+        };
+        ctx.repo.user_context(id).await?
+    } else {
+        ctx.admin().await?
+    };
+    let result = if command == "mirror:detach" {
+        apply::detach(&ctx.repo, &actor, slug).await.map(|()| None)
+    } else {
+        let options = Options {
+            id_key: args.value("id-key").unwrap_or("id"),
+            files_url: args.value("files-url"),
+            images_url: args.value("images-url"),
+            allow_restricted_removal: args.has("allow-restricted-removal"),
+            dry_run: args.has("dry-run"),
+        };
+        let folder = args.pos.first().ok_or_else(|| invalid("a folder is required"))?;
+        apply::run(&ctx.repo, &actor, slug, Path::new(folder), &options)
+            .await
+            .map(Some)
+    };
+    match result {
+        Ok(Some(report)) if args.has("json") => {
+            serde_json::to_writer(&mut console.out, &report)?;
+            writeln!(console.out)?;
+        }
+        Ok(Some(report)) => write!(console.out, "{report}")?,
+        Ok(None) => writeln!(console.out, "Mirror detached.")?,
+        Err(error) => {
+            writeln!(console.err, "{error}")?;
+            return Ok(if error.is_usage() { 2 } else { 1 });
+        }
     }
     Ok(0)
 }

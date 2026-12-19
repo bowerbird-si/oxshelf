@@ -32,7 +32,7 @@ interface RevisionRow {
 
 const props = defineProps<{
   pageTitle?: string;
-  page: { id: number; name: string; url: string };
+  page: { id: number; name: string; url: string; mirrored?: boolean };
   revisions: RevisionRow[];
   revisions_pagination?: { previous?: string | null; next?: string | null };
 }>();
@@ -116,12 +116,12 @@ function deleteRevision(rev: RevisionRow): void {
                       Diff
                     </Link>
                   </Button>
-                  <Button v-if="idx > 0" variant="outline" size="xs" @click="restoreRevision(rev)">
+                  <Button v-if="idx > 0 && !props.page.mirrored" variant="outline" size="xs" @click="restoreRevision(rev)">
                     <RotateCcw class="size-3" aria-hidden="true" />
                     Restore
                   </Button>
                   <Button
-                    v-if="idx > 0"
+                    v-if="idx > 0 && !props.page.mirrored"
                     variant="ghost"
                     size="icon-xs"
                     class="text-destructive hover:text-destructive"

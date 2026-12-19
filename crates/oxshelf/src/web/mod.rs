@@ -43,9 +43,8 @@ use oxshelf_core::{
     config::OxShelfConfig,
     entities::ContentOptions,
     permissions::Permission,
-    references::ReferenceUpdater,
     repository::Repository,
-    search::{EmbeddingIndexHook, EmbeddingProvider, HttpEmbeddingProvider, SearchIndex},
+    search::{EmbeddingProvider, HttpEmbeddingProvider},
     settings::{SettingsRepo, coerce, default_value},
 };
 use oxshelf_lang::LocaleManager;
@@ -195,16 +194,9 @@ impl WebApp {
             embeddings,
             embeddings_enabled: embeddings_enabled.clone(),
             job_pump: Default::default(),
-            repo: repo
+            repo: crate::domain_repository::configure(repo, &config, embeddings_enabled)
                 .with_activity_dispatcher(activity_queue.clone())
-                .with_activity_listener(activity_queue.clone())
-                .with_auth_options(&config)
-                .with_content_options(ContentOptions::from_config(&config))
-                .with_domain_hook(SearchIndex)
-                .with_domain_hook(EmbeddingIndexHook::shared(Arc::clone(&embeddings_enabled)))
-                .with_domain_hook(
-                    ReferenceUpdater::from_config(&config).with_embeddings_enabled(embeddings_enabled),
-                ),
+                .with_activity_listener(activity_queue.clone()),
             config,
             activity_queue,
             services,
@@ -712,6 +704,7 @@ type Result<T> = std::result::Result<T, Failure>;
 enum Failure {
     Status(StatusCode),
     Invalid(&'static str),
+    Conflict(String),
     Unavailable(&'static str),
     Internal,
 }
@@ -737,6 +730,7 @@ impl From<DomainError> for Failure {
             | DomainError::DraftGenerationConflict { .. }
             | DomainError::StaleDraftConflict { .. }
             | DomainError::ConversionLossConfirmationRequired(_) => Self::Status(StatusCode::CONFLICT),
+            error @ DomainError::MirroredReadOnly { .. } => Self::Conflict(error.to_string()),
             DomainError::Invalid(message) => Self::Invalid(message),
             DomainError::Html(_) => Self::Invalid("Invalid HTML content"),
             _ => Self::Internal,
@@ -815,10 +809,11 @@ impl WebRequest<'_> {
 
     async fn error(&self, failure: Failure, ajax: bool) -> Response {
         let (status, message) = match failure {
-            Failure::Status(status) => (status, status.canonical_reason().unwrap_or("Page Expired")),
-            Failure::Invalid(message) => (StatusCode::UNPROCESSABLE_ENTITY, message),
-            Failure::Unavailable(message) => (StatusCode::SERVICE_UNAVAILABLE, message),
-            Failure::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
+            Failure::Status(status) => (status, status.canonical_reason().unwrap_or("Page Expired").into()),
+            Failure::Invalid(message) => (StatusCode::UNPROCESSABLE_ENTITY, message.into()),
+            Failure::Unavailable(message) => (StatusCode::SERVICE_UNAVAILABLE, message.into()),
+            Failure::Conflict(message) => (StatusCode::CONFLICT, message),
+            Failure::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error".into()),
         };
         if ajax {
             return (status, Json(json!({"message": message}))).into_response();

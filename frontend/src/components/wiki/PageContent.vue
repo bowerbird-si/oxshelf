@@ -472,7 +472,13 @@ function onClick(event: MouseEvent): void {
   if (url.origin !== window.location.origin) return;
   event.preventDefault();
   closePreview();
-  router.visit(url.href);
+  router.visit(url.href, {
+    onSuccess: async () => {
+      if (!url.hash) return;
+      await nextTick();
+      scrollToFragment(url.hash);
+    },
+  });
 }
 
 useEventListener(window, 'scroll', () => preview.value && closePreview(), { passive: true, capture: true });
@@ -503,7 +509,28 @@ function reset(): void {
   codeBlocks.value = [];
 }
 
-onMounted(enhance);
+function scrollToFragment(hash: string): void {
+  if (!hash) return;
+  let id: string;
+  try {
+    id = decodeURIComponent(hash.slice(1));
+  } catch {
+    return;
+  }
+  const target = document.getElementById(id);
+  if (!target?.closest('[data-ox-page-content]')) return;
+  if (window.location.hash !== hash) {
+    const current = new URL(window.location.href);
+    current.hash = hash;
+    window.history.replaceState(window.history.state, '', current);
+  }
+  target.scrollIntoView();
+}
+
+onMounted(() => {
+  enhance();
+  scrollToFragment(window.location.hash);
+});
 watch(() => props.html, reset, { flush: 'pre' });
 watch(() => props.html, enhance, { flush: 'post' });
 onBeforeUnmount(() => {

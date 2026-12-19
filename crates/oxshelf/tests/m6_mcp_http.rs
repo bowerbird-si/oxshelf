@@ -2037,3 +2037,68 @@ async fn account_auth_exposes_mcp_setup_endpoint_and_access_state() -> Result {
     })
     .await
 }
+
+#[tokio::test]
+async fn markdown_mirror_rejects_mcp_edits_but_allows_comments() -> Result {
+    live(|f| async move {
+        let s = Server::start(&f, "/wiki", &[]).await?;
+        let mut b = s.browser();
+        assert_eq!(b.login(EMAIL).await?.status(), StatusCode::FOUND);
+        let client = s.register("Notes reader", CALLBACK).await?;
+        let full = tokens(&s, &mut b, &client, CALLBACK, Some("mcp:read mcp:write")).await?;
+        let access = string(&full, "access_token")?;
+        let book = s
+            .tool(access, "create_book", json!({"name":"Field guide"}))
+            .await?;
+        let book_id = number(&book, "id")?;
+        let slug = f.repo.book(book_id).await?.ok_or("book missing")?.entity.slug;
+        let folder = tempfile::tempdir()?;
+        std::fs::write(folder.path().join("guide.md"), "# Guide\n\nRead this page.")?;
+        let actor = f.repo.user_context(1).await?;
+        oxshelf_core::mirror::apply::run(&f.repo, &actor, &slug, folder.path(), &Default::default()).await?;
+
+        let pages = s.tool(access, "list_pages", json!({"book_id":book_id})).await?;
+        let page = number(&pages["items"][0], "id")?;
+        let response = s
+            .rpc(
+                Some(access),
+                "tools/call",
+                json!({
+                    "name": "update_page",
+                    "arguments": {"id":page,"expected_revision_count":1,"html":"<p>New text.</p>"},
+                }),
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let rpc: Value = response.json().await?;
+        assert_eq!(rpc["result"]["isError"], true);
+        let rejected = &rpc["result"]["structuredContent"];
+        assert_eq!(rejected["error"], "mirrored_read_only");
+        assert!(string(rejected, "message")?.contains("guide.md"));
+        let read = s.tool(access, "get_page", json!({"id":page})).await?;
+        assert_eq!(read["markdown"], "");
+        assert!(string(&read, "html")?.contains("Read this page."));
+        let comment = s
+            .tool(
+                access,
+                "create_comment",
+                json!({"page_id":page,"html":"<p>A note</p>"}),
+            )
+            .await?;
+        assert!(number(&comment, "id")? > 0);
+
+        // A legacy import can already have an individual over-limit block.
+        let table = f.table("entity_page_data");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {table} SET html=? WHERE page_id=?"
+        )))
+        .bind(format!("<p>{}</p>", "x".repeat(1024 * 1024 + 8)))
+        .bind(page)
+        .execute(&f.pool)
+        .await?;
+        let read = s.tool(access, "get_page", json!({"id":page})).await?;
+        assert!(string(&read, "html")?.starts_with("&lt;p&gt;"));
+        Ok(())
+    })
+    .await
+}

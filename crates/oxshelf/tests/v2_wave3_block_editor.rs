@@ -5925,3 +5925,168 @@ async fn api_attachments_enforce_chapter_visibility_across_list_read_and_mutatio
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn chromium_markdown_mirror() -> Result {
+    if std::env::var("OXSHELF_RUN_BROWSER_TESTS").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    let browser = std::env::var_os("CHROMIUM").ok_or("CHROMIUM is required for the mirror browser test")?;
+    let wiki = Wiki::new(false).await?;
+    let folder = tempfile::tempdir()?;
+    std::fs::write(
+        folder.path().join("guide.md"),
+        r#"# Guide
+
+[Jump to details](other.md#some-heading)
+
+```mermaid
+flowchart TD
+  A --> B
+```
+
+```mermaid
+sequenceDiagram
+  A->>B: Hello
+```
+
+```mermaid
+stateDiagram-v2
+  [*] --> Ready
+```
+
+```mermaid
+xychart-beta
+  x-axis [A, B]
+  y-axis 0 --> 10
+  bar [2, 5]
+```
+
+```mermaid
+gantt
+  dateFormat YYYY-MM-DD
+  Plan :a1, 2026-01-01, 2d
+```
+
+```mermaid
+erDiagram
+  TEAM ||--o{ MEMBER : includes
+```
+
+```mermaid
+timeline
+  2026 : First entry
+```
+"#,
+    )?;
+    std::fs::write(
+        folder.path().join("other.md"),
+        format!(
+            "# Other\n\n{}\n## Some heading\n\n{}",
+            "A paragraph before the destination.\n\n".repeat(75),
+            "A paragraph after the destination.\n\n".repeat(35),
+        ),
+    )?;
+    let report = oxshelf_core::mirror::apply::run(
+        &wiki.repo,
+        &wiki.admin,
+        &wiki.book.slug,
+        folder.path(),
+        &Default::default(),
+    )
+    .await?;
+    assert_eq!(report.pages.created, 2);
+    let fixtures = json!({
+        "base": wiki.base,
+        "cookie": wiki.cookie,
+        "session": SESSION,
+        "guide": format!("/books/{}/page/guide", wiki.book.slug),
+        "other": format!("/books/{}/page/other", wiki.book.slug),
+    });
+    use tokio::io::AsyncWriteExt as _;
+    let mut child = tokio::process::Command::new("node")
+        .current_dir(ROOT)
+        .env("CHROMIUM", browser)
+        .arg("scripts/test-mirror-browser.mjs")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or("missing browser fixture input")?
+        .write_all(&serde_json::to_vec(&fixtures)?)
+        .await?;
+    let output = child.wait_with_output().await?;
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn markdown_mirror_rest_reads_large_pages_and_rejects_writes() -> Result {
+    let wiki = Wiki::new(false).await?;
+    let folder = tempfile::tempdir()?;
+    std::fs::write(
+        folder.path().join("bytes.md"),
+        format!(
+            "# Large bytes\n\n{}",
+            format!("{}\n\n", "a".repeat(1024)).repeat(1050)
+        ),
+    )?;
+    std::fs::write(
+        folder.path().join("nodes.md"),
+        format!("# Many nodes\n\n{}", "A **bold** word.\n\n".repeat(3000)),
+    )?;
+    oxshelf_core::mirror::apply::run(
+        &wiki.repo,
+        &wiki.admin,
+        &wiki.book.slug,
+        folder.path(),
+        &Default::default(),
+    )
+    .await?;
+    let auth = wiki.token().await?;
+    let pages = wiki
+        .repo
+        .list_visible_entities(&wiki.admin, oxshelf_core::models::EntityType::Page)
+        .await?;
+    for page in pages {
+        let path = format!("{}/api/pages/{}", wiki.base, page.key.id);
+        let response = wiki
+            .client
+            .get(&path)
+            .header("authorization", &auth)
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let data: Value = response.json().await?;
+        assert_eq!(data["markdown"], "");
+        let html = data["html"].as_str().ok_or("missing HTML")?;
+        if page.name == "Large bytes" {
+            assert!(html.len() > 1024 * 1024);
+        } else {
+            assert_eq!(html.matches("<strong>").count(), 3000);
+        }
+        let response = wiki
+            .client
+            .put(&path)
+            .header("authorization", &auth)
+            .json(&json!({"name":"New title"}))
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(
+            response.json::<Value>().await?["error"]["message"]
+                .as_str()
+                .is_some_and(|text| text.contains("is read-only"))
+        );
+    }
+    Ok(())
+}

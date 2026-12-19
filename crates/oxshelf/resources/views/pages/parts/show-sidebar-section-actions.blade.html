@@ -10,7 +10,7 @@
                 <span>{{ php::echo(trans('common.edit')) }}</span>
             </a>
         @endif
-        @if(user_can(context('permissions'), 'page-create-all') || user_can(context('permissions'), 'page-create-own') || user_can(context('permissions'), 'create:any:book') || user_can(context('permissions'), 'create:any:chapter'))
+        @if(!php::boolval(page.mirror ?? None) && (user_can(context('permissions'), 'page-create-all') || user_can(context('permissions'), 'page-create-own') || user_can(context('permissions'), 'create:any:book') || user_can(context('permissions'), 'create:any:chapter')))
             <a href="{{ php::echo(entity_url(context('app_url'), page, '/copy')) }}" data-shortcut="copy" class="icon-list-item">
                 <span>@icon('copy')</span>
                 <span>{{ php::echo(trans('common.copy')) }}</span>

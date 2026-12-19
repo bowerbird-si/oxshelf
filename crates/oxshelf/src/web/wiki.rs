@@ -241,8 +241,19 @@ async fn project_access(req: &mut WebRequest<'_>, row: &Entity) -> Result<()> {
             [RestrictionsManage, RestrictionsManage],
         ),
     };
+    let mirrored = req
+        .app
+        .repo
+        .visible_mirror_source(req.actor()?, row.key)
+        .await?
+        .is_some();
     for p in typed.into_iter().chain(extra).chain([RestrictionsManage, View]) {
-        let allowed = access(req, row, p).await?;
+        let read_only = mirrored
+            && matches!(
+                p,
+                PageUpdate | PageDelete | PageCreate | ChapterUpdate | ChapterDelete | ChapterCreate
+            );
+        let allowed = !read_only && access(req, row, p).await?;
         req.ctx.permissions.insert(
             format!("{}:{}:{}", p.as_str(), row.key.kind.as_str(), row.key.id),
             allowed,
@@ -327,6 +338,14 @@ async fn page_view_data(req: &WebRequest<'_>, page: &Page, html: String) -> Resu
     let book = parent_view(req, &page.entity).await?;
     let slug = book["slug"].as_str().unwrap_or_default();
     let mut view = page_view(page, slug, html);
+    if let Some((path, url)) = req
+        .app
+        .repo
+        .visible_mirror_source(req.actor()?, page.entity.key)
+        .await?
+    {
+        view["mirror"] = json!({"path": path, "url": url});
+    }
     super::m2::collaboration::entity_details(req, &page.entity, &mut view, !page.draft).await?;
     let chapter = match page.entity.chapter_id.filter(|&id| id != 0) {
         Some(id) => req.app.repo.visible_chapter(req.actor()?, id).await?,
@@ -1160,6 +1179,7 @@ async fn show_container(
         }
     }
     let actor = req.actor()?;
+    let mirror = repo.visible_mirror_source(actor, row.key).await?;
     let mut list_options = list_sort(prefix);
     let mut data = match kind {
         Shelf => {
@@ -1203,6 +1223,7 @@ async fn show_container(
             let mut view = container_view(req, row, "", &book.data).await?;
             attach_covers(repo, std::slice::from_mut(&mut view), &[row.key]).await?;
             super::m2::collaboration::entity_details(req, row, &mut view, action.is_empty()).await?;
+            view["mirrored"] = json!(mirror.is_some());
             let children = if action.is_empty() {
                 tree(req, row).await?
             } else {
@@ -1220,6 +1241,7 @@ async fn show_container(
             let mut view = container_view(req, row, slug, &chapter.data).await?;
             super::m2::collaboration::entity_details(req, row, &mut view, action.is_empty()).await?;
             view["book"] = book.clone();
+            view["mirrored"] = json!(mirror.is_some());
             let children = if action.is_empty() {
                 tree(req, parent).await?
             } else {
@@ -2169,6 +2191,7 @@ async fn revisions_index(req: &mut WebRequest<'_>, row: &Entity, book: &Entity) 
     {
         page["chapter"] = entity_view(&chapter, &book.slug, false);
     }
+    page["mirrored"] = json!(repo.visible_mirror_source(req.actor()?, row.key).await?.is_some());
     page["revision_count"] = json!(version);
     let (_, descending) = preferred_sort(req, "page_revisions", "id", true);
     let rows = repo
@@ -2907,6 +2930,8 @@ async fn render_v2_container(
         .await?
         .max(0);
     let references_url = req.app.location(&format!("{path}/references"));
+    let mirror = req.app.repo.visible_mirror_source(req.actor()?, row.key).await?;
+    let mirrored = mirror.is_some();
     match kind {
         Shelf => {
             let shelf = &data["shelf"];
@@ -3054,8 +3079,8 @@ async fn render_v2_container(
                         .collect()
                 })
                 .unwrap_or_default();
-            let can_create_page = access(req, row, Permission::PageCreate).await?;
-            let can_create_chapter = access(req, row, Permission::ChapterCreate).await?;
+            let can_create_page = !mirrored && access(req, row, Permission::PageCreate).await?;
+            let can_create_chapter = !mirrored && access(req, row, Permission::ChapterCreate).await?;
             let can_edit = access(req, row, Permission::BookUpdate).await?;
             let can_delete = access(req, row, Permission::BookDelete).await?;
             let can_permissions = access(req, row, Permission::RestrictionsManage).await?;
@@ -3098,7 +3123,7 @@ async fn render_v2_container(
                     "create_chapter_url": req.app.location(&format!("{path}/create-chapter")),
                     "can_edit": can_edit,
                     "edit_url": req.app.location(&format!("{path}/edit")),
-                    "sort_url": req.app.location(&format!("{path}/sort")),
+                    "sort_url": (!mirrored).then(|| req.app.location(&format!("{path}/sort"))),
                     "can_copy": req.actor()?.has(Permission::BookCreateAll) || req.actor()?.has(Permission::BookCreateOwn),
                     "copy_url": req.app.location(&format!("{path}/copy")),
                     "can_permissions": can_permissions,
@@ -3164,9 +3189,9 @@ async fn render_v2_container(
                         .collect()
                 })
                 .unwrap_or_default();
-            let can_create_page = access(req, row, Permission::PageCreate).await?;
-            let can_edit = access(req, row, Permission::ChapterUpdate).await?;
-            let can_delete = access(req, row, Permission::ChapterDelete).await?;
+            let can_create_page = !mirrored && access(req, row, Permission::PageCreate).await?;
+            let can_edit = !mirrored && access(req, row, Permission::ChapterUpdate).await?;
+            let can_delete = !mirrored && access(req, row, Permission::ChapterDelete).await?;
             let can_permissions = access(req, row, Permission::RestrictionsManage).await?;
             let can_export = req.actor()?.has(Permission::ContentExport);
             let is_favourite = if req.actor()?.is_guest() {
@@ -3204,7 +3229,8 @@ async fn render_v2_container(
                     "create_page_url": req.app.location(&format!("{path}/create-page")),
                     "can_edit": can_edit,
                     "edit_url": req.app.location(&format!("{path}/edit")),
-                    "can_copy": req.actor()?.has(Permission::ChapterCreateAll) || req.actor()?.has(Permission::ChapterCreateOwn),
+                    "can_copy": !mirrored && (req.actor()?.has(Permission::ChapterCreateAll) || req.actor()?.has(Permission::ChapterCreateOwn)),
+                    "mirror": mirror.map(|(path, url)| json!({"path": path, "url": url})),
                     "copy_url": req.app.location(&format!("{path}/copy")),
                     "can_move": can_edit && can_delete,
                     "move_url": req.app.location(&format!("{path}/move")),
@@ -3313,8 +3339,11 @@ async fn render_v2_page(
             })
         })
         .collect();
+    let mirror = &data["mirror"];
+    let mirrored = !mirror.is_null();
     let mut new_sub_page_url = String::new();
-    if ancestors.len() < usize::from(oxshelf_core::knowledge_graph::MAX_SUBPAGE_DEPTH)
+    if !mirrored
+        && ancestors.len() < usize::from(oxshelf_core::knowledge_graph::MAX_SUBPAGE_DEPTH)
         && access(req, &page.entity, Permission::PageUpdate).await?
     {
         let parent = if let Some(id) = page.entity.chapter_id.filter(|id| *id != 0) {
@@ -3336,7 +3365,7 @@ async fn render_v2_page(
 
     let attachment_service = AttachmentService::new(repo, &req.app.media_storage).for_page_manager();
     let page_id = page.entity.key.id;
-    let can_manage_media = if actor.is_guest() {
+    let can_manage_media = if mirrored || actor.is_guest() {
         false
     } else {
         match attachment_service.can_edit_page(actor, page_id).await {
@@ -3373,8 +3402,10 @@ async fn render_v2_page(
     };
     let reference_count = backlinks.len();
     let references_url = req.app.location(&format!("{page_base_path}/references"));
-    let can_edit = access(req, &page.entity, Permission::PageUpdate).await?;
-    let can_create_page = access(req, book, Permission::PageCreate).await?;
+    let can_edit = !mirrored && access(req, &page.entity, Permission::PageUpdate).await?;
+    let can_create_page = !mirrored
+        && repo.visible_mirror_source(actor, book.key).await?.is_none()
+        && access(req, book, Permission::PageCreate).await?;
     let shell = super::inertia::V2ShellData {
         page_title: if is_home {
             String::new()
@@ -3397,6 +3428,7 @@ async fn render_v2_page(
             "id": page.entity.key.id,
             "name": page.entity.name,
             "html": html,
+            "mirror": mirror,
             "sub_pages": sub_pages,
             "new_sub_page_url": new_sub_page_url,
             "graph_url": req.app.location(&format!("/ajax/graph/page/{}?hops=2", page.entity.key.id)),

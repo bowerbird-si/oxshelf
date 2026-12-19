@@ -2,7 +2,7 @@ use oxshelf_core::{
     DomainResult,
     api_content::{ContentList, CoveredContainer, api_timestamp},
     collaboration::{Comment, CommentChange, CommentRepo, Tag, TagRepo},
-    entities::{ContainerPatch, ContentOptions, FieldUpdate},
+    entities::{ContainerPatch, FieldUpdate},
     models::{Entity, EntityKey, EntityType, EntityType::*, Page},
     revisions::{PageInput, content_editor},
     search::{SearchOptions, SearchRunner, SearchScope},
@@ -340,6 +340,9 @@ fn error_value(error: DomainError, page_id: Option<&Value>) -> Value {
                 "current_revision_count": actual, "updated_at": updated_at.map(api_timestamp), "page_id": page_id,
             });
         }
+        error @ DomainError::MirroredReadOnly { .. } => {
+            return json!({"error":"mirrored_read_only","message":error.to_string()});
+        }
         DomainError::NotFound => ("not_found", "The requested record is not available."),
         DomainError::Forbidden => (
             "forbidden",
@@ -464,7 +467,9 @@ async fn get(repo: &Repository, actor: &UserContext, key: EntityKey) -> DomainRe
                 .visible_page(actor, key.id)
                 .await?
                 .ok_or(DomainError::NotFound)?;
-            page.html = ContentOptions::default().prepare(&page.html)?.1;
+            page.html = oxshelf_core::references::PageIncludeParser::new(repo, actor)
+                .render_api(&page)
+                .await?;
             return Ok(page_json(&page));
         }
     }

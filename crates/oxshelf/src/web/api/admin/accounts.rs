@@ -76,7 +76,7 @@ pub(super) async fn roles(request: &ApiRequest<'_>, value: Option<&str>, read: b
 
 fn business(message: &'static str) -> ApiError {
     ApiError {
-        message,
+        message: message.into(),
         ..ApiError::status(StatusCode::INTERNAL_SERVER_ERROR)
     }
 }

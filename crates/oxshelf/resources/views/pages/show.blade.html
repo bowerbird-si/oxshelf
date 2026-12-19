@@ -13,6 +13,16 @@
     </div>
 
     <main class="content-wrap card">
+        @if(php::boolval(page.mirror ?? None))
+            <p class="text-small text-muted">
+                Mirrored from
+                @if(php::boolval(page.mirror.url ?? None))
+                    <a href="{{ php::echo(page.mirror.url) }}"><code>{{ php::echo(page.mirror.path) }}</code></a>
+                @else
+                    <code>{{ php::echo(page.mirror.path) }}</code>
+                @endif
+            </p>
+        @endif
         <div component="page-display"
              option:page-display:page-id="{{ php::echo(page.id) }}"
              class="page-content clearfix">

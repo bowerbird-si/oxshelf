@@ -46,11 +46,12 @@ pub(super) async fn route(
             .map_err(|err| match err {
                 DomainError::Invalid(message) => ApiError {
                     status: StatusCode::INTERNAL_SERVER_ERROR,
-                    message: if message == "cannot delete the active custom homepage" {
+                    message: (if message == "cannot delete the active custom homepage" {
                         "Cannot delete a page while it is set as a homepage"
                     } else {
                         message
-                    },
+                    })
+                    .into(),
                     validation: None,
                 },
                 _ => err.into(),
@@ -197,7 +198,7 @@ async fn save_container(
     let name_error = |error| match error {
         DomainError::Invalid(message @ "The selected book was not found") => ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
-            message,
+            message: message.into(),
             validation: None,
         },
         _ => domain_field(error, "name"),

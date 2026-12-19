@@ -54,7 +54,7 @@ jobs:
           echo "CHROMIUM=$CHROME" >> "$GITHUB_ENV"
           "$CHROME" --version
 
-      - name: Run all 6 Chromium strict-CSP browser suites
+      - name: Run the Chromium browser suites
         env:
           OXSHELF_RUN_BROWSER_TESTS: "1"
           OXSHELF_STRICT_CSP_TESTS: "1"
@@ -68,6 +68,7 @@ jobs:
             chromium_strict_csp_knowledge_graph \
             chromium_default_csp \
             chromium_nonce_only_styles \
+            chromium_markdown_mirror \
             scalar_reference_strict_csp_subpath_chromium
 
   live-db-matrix:
@@ -161,6 +162,7 @@ jobs:
           cargo test --locked -p oxshelf-core \
             --test astra_audit_regressions \
             --test migrate_db \
+            --test mirror_apply \
             --test wave2_knowledge_graph \
             --test wave3_block_doc \
             --test wave4_hybrid_search \

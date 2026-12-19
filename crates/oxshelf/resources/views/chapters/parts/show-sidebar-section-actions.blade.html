@@ -17,7 +17,7 @@
                 <span>{{ php::echo(trans('common.edit')) }}</span>
             </a>
         @endif
-        @if(user_can(context('permissions'), 'create:any:book') || user_can(context('permissions'), 'chapter-create-all') || user_can(context('permissions'), 'chapter-create-own'))
+        @if(!php::boolval(chapter.mirrored ?? None) && (user_can(context('permissions'), 'create:any:book') || user_can(context('permissions'), 'chapter-create-all') || user_can(context('permissions'), 'chapter-create-own')))
             <a href="{{ php::echo(entity_url(context('app_url'), chapter, '/copy')) }}" data-shortcut="copy" class="icon-list-item">
                 <span>@icon('copy')</span>
                 <span>{{ php::echo(trans('common.copy')) }}</span>
@@ -42,7 +42,7 @@
             </a>
         @endif
 
-        @if(php::boolval(chapter.book) && php::boolval(user_can(context('permissions'), permission('BookUpdate'), chapter.book)))
+        @if(!php::boolval(chapter.mirrored ?? None) && (php::boolval(chapter.book) && php::boolval(user_can(context('permissions'), permission('BookUpdate'), chapter.book))))
             <hr class="primary-background"/>
             <a href="{{ php::echo(entity_url(context('app_url'), chapter.book, '/sort')) }}" data-shortcut="sort" class="icon-list-item">
                 <span>@icon('sort')</span>

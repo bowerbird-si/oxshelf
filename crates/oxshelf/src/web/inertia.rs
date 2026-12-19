@@ -1149,14 +1149,21 @@ async fn build_page_meta(req: &WebRequest<'_>, page_id: u64) -> Result<(Value, V
         return Ok((Value::Null, Value::Null));
     };
     let page = link.page;
+    let mirrored = repo
+        .visible_mirror_source(actor, page.entity.key)
+        .await?
+        .is_some();
     let perm = PermissionApplicator::new(repo, actor);
-    let can_edit = perm
-        .check_ownable_user_access(&page.entity, Permission::PageUpdate)
-        .await?;
-    let can_delete = perm
-        .check_ownable_user_access(&page.entity, Permission::PageDelete)
-        .await?;
-    let can_copy = actor.has(Permission::PageCreateAll) || actor.has(Permission::PageCreateOwn);
+    let can_edit = !mirrored
+        && perm
+            .check_ownable_user_access(&page.entity, Permission::PageUpdate)
+            .await?;
+    let can_delete = !mirrored
+        && perm
+            .check_ownable_user_access(&page.entity, Permission::PageDelete)
+            .await?;
+    let can_copy =
+        !mirrored && (actor.has(Permission::PageCreateAll) || actor.has(Permission::PageCreateOwn));
     let can_move = can_edit && can_delete;
     let can_permissions = perm
         .check_ownable_user_access(&page.entity, Permission::RestrictionsManage)

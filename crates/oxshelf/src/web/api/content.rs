@@ -87,7 +87,7 @@ pub(super) async fn dispatch(req: &mut ApiRequest<'_>) -> ApiResult<Option<Respo
     let head = req.method == Method::HEAD;
     let mut response = execute(req, route).await.map_err(|mut error| {
         if error.status == StatusCode::FORBIDDEN {
-            error.message = "You do not have permission to perform the requested action.";
+            error.message = "You do not have permission to perform the requested action.".into();
         }
         error
     })?;

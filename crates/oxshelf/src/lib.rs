@@ -4,6 +4,7 @@
 
 mod assets;
 pub mod cli;
+mod domain_repository;
 mod telemetry;
 pub use assets::RuntimeAssets;
 pub use telemetry::init_telemetry;

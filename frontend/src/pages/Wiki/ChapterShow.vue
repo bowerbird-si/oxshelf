@@ -52,6 +52,7 @@ const props = defineProps<{
     reference_count: number;
     references_url: string;
     is_favourite?: boolean;
+    mirror?: { path: string; url?: string | null } | null;
     can_create_page?: boolean;
     create_page_url?: string;
     can_edit?: boolean;
@@ -198,6 +199,9 @@ async function toggleFavourite(): Promise<void> {
         <h1 class="text-2xl font-semibold tracking-[-0.025em] sm:text-3xl">
           {{ props.screen.name }}
         </h1>
+        <p v-if="props.screen.mirror" class="text-sm text-muted-foreground">
+          Mirrored from <code>{{ props.screen.mirror.path }}</code>
+        </p>
         <p v-if="props.screen.description" class="max-w-2xl text-sm leading-relaxed text-muted-foreground">
           {{ props.screen.description }}
         </p>

@@ -95,7 +95,7 @@ type ApiResult<T> = Result<T, ApiError>;
 
 struct ApiError {
     status: StatusCode,
-    message: &'static str,
+    message: std::borrow::Cow<'static, str>,
     validation: Option<Value>,
 }
 
@@ -103,7 +103,7 @@ impl ApiError {
     fn status(status: StatusCode) -> Self {
         Self {
             status,
-            message: "An error occurred",
+            message: "An error occurred".into(),
             validation: None,
         }
     }
@@ -111,7 +111,7 @@ impl ApiError {
     fn validation(fields: Value) -> Self {
         Self {
             status: StatusCode::UNPROCESSABLE_ENTITY,
-            message: "The given data was invalid.",
+            message: "The given data was invalid.".into(),
             validation: Some(fields),
         }
     }
@@ -121,7 +121,7 @@ impl From<ApiAuthError> for ApiError {
     fn from(error: ApiAuthError) -> Self {
         Self {
             status: StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            message: error.message(),
+            message: error.message().into(),
             validation: None,
         }
     }
@@ -134,7 +134,12 @@ impl From<Failure> for ApiError {
             Failure::Invalid(message) => Self::validation(json!({ "request": [message] })),
             Failure::Unavailable(message) => Self {
                 status: StatusCode::SERVICE_UNAVAILABLE,
-                message,
+                message: message.into(),
+                validation: None,
+            },
+            Failure::Conflict(message) => Self {
+                status: StatusCode::CONFLICT,
+                message: message.into(),
                 validation: None,
             },
             Failure::Internal => Self::status(StatusCode::INTERNAL_SERVER_ERROR),
@@ -147,7 +152,7 @@ impl From<DomainError> for ApiError {
         match error {
             DomainError::NotFound => Self {
                 status: StatusCode::NOT_FOUND,
-                message: "The requested resource could not be found.",
+                message: "The requested resource could not be found.".into(),
                 validation: None,
             },
             other => Failure::from(other).into(),

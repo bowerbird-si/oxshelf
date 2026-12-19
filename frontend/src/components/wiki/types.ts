@@ -95,6 +95,7 @@ export interface PageWorkflow {
 }
 
 export interface PageScreen {
+  mirror?: { path: string; url?: string | null } | null;
   id: number;
   name: string;
   html: string;

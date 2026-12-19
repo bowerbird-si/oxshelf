@@ -17,7 +17,7 @@
 
         <hr class="primary-background">
 
-        @if(php::boolval(user_can(context('permissions'), permission('BookUpdate'), book)))
+        @if(!php::boolval(book.mirrored ?? None) && (php::boolval(user_can(context('permissions'), permission('BookUpdate'), book))))
             <a href="{{ php::echo(entity_url(context('app_url'), book, '/edit')) }}" data-shortcut="edit" class="icon-list-item">
                 <span>@icon('edit')</span>
                 <span>{{ php::echo(trans('common.edit')) }}</span>

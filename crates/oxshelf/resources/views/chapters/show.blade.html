@@ -40,7 +40,7 @@
                                 <span>{{ php::echo(trans('entities.books_empty_create_page')) }}</span>
                             </a>
                         @endif
-                        @if(php::boolval(user_can(context('permissions'), permission('BookUpdate'), book)))
+                        @if(!php::boolval(chapter.mirrored ?? None) && php::boolval(user_can(context('permissions'), permission('BookUpdate'), book)))
                             <a href="{{ php::echo(entity_url(context('app_url'), book, '/sort')) }}" class="icon-list-item text-book">
                                 <span class="icon">@icon('book')</span>
                                 <span>{{ php::echo(trans('entities.books_empty_sort_current_book')) }}</span>

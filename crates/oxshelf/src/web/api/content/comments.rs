@@ -55,7 +55,7 @@ pub(super) async fn route(req: &ApiRequest<'_>, id: Option<u32>) -> ApiResult<Re
                         | "Only top-level comments can be un-archived."),
                     ) => ApiError {
                         status: StatusCode::BAD_REQUEST,
-                        message,
+                        message: message.into(),
                         validation: None,
                     },
                     other => super::domain_field(other, "html"),
@@ -88,7 +88,7 @@ pub(super) async fn route(req: &ApiRequest<'_>, id: Option<u32>) -> ApiResult<Re
             .map_err(|error| match error {
                 DomainError::Invalid(message @ "Cannot add a comment to a draft page") => ApiError {
                     status: StatusCode::INTERNAL_SERVER_ERROR,
-                    message,
+                    message: message.into(),
                     validation: None,
                 },
                 other => super::domain_field(other, "html"),

@@ -50,6 +50,8 @@ mod m7_upgrade_rehearsal_mysql;
 mod m7a_cli_and_meta_http;
 #[path = "migrate_db_cli.rs"]
 mod migrate_db_cli;
+#[path = "mirror_cli.rs"]
+mod mirror_cli;
 #[path = "operations.rs"]
 mod operations;
 #[path = "parity_audit_mysql.rs"]
