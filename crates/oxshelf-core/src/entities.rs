@@ -258,21 +258,28 @@ fn purify_wiki_with(
     escape_oversized: bool,
     purify: &mut impl FnMut(&str, bool) -> DomainResult<String>,
 ) -> DomainResult<String> {
-    let (mut output, repaired) = purify_wiki_pass(input, escape_oversized, purify)?;
-    if !repaired || escape_oversized {
+    let (mut output, tree) = purify_wiki_pass(input, escape_oversized, purify)?;
+    let Some(tree) = tree.filter(|_| !escape_oversized) else {
         return Ok(output);
-    }
+    };
 
     // Rejoining repaired markup can change which serialization the next
     // pass uses. For example, a discarded transport attribute can leave the
     // whole page free of transport markers. Return a fixed point of the
     // normal preparation path under the same resource limits.
     const MAX_RECHECKS: usize = 3;
+    let mut reserialized = false;
     for _ in 0..MAX_RECHECKS {
         let (next, _) = purify_wiki_pass(&output, false, purify)?;
         if next == output {
+            // The first join was already parsed in the reader's context.
+            // If a recheck changed its bytes, verify the final tree again.
+            if reserialized {
+                tree.verify(&output)?;
+            }
             return Ok(output);
         }
+        reserialized = true;
         output = next;
     }
     Err(laravel_rust_purifier::PurifierError::UnstableFragment.into())
@@ -282,7 +289,7 @@ fn purify_wiki_pass(
     input: &str,
     escape_oversized: bool,
     purify: &mut impl FnMut(&str, bool) -> DomainResult<String>,
-) -> DomainResult<(String, bool)> {
+) -> DomainResult<(String, Option<wiki_fragment::ExpectedTree>)> {
     use laravel_rust_purifier::PurifierError;
 
     let transport = wiki_uses_transport(input);
@@ -290,7 +297,7 @@ fn purify_wiki_pass(
     if input.len() <= PURIFIER_BYTES {
         match clean(input) {
             Err(DomainError::Html(PurifierError::ResourceLimit)) => {}
-            result => return result.map(|html| (html, false)),
+            result => return result.map(|html| (html, None)),
         }
     }
     let (document, unrepaired) = wiki_fragment::parse(input, true);
@@ -312,10 +319,12 @@ fn purify_wiki_pass(
         &mut clean,
     )?;
     let html = unique_wiki_ids(output.html);
-    if let Some(tree) = output.tree {
+    let mut tree = output.tree;
+    if let Some(tree) = &mut tree {
+        tree.deduplicate_ids();
         tree.verify(&html)?;
     }
-    Ok((html, !unrepaired))
+    Ok((html, tree))
 }
 
 pub(crate) fn wiki_parses_without_repairs(input: &str) -> bool {
@@ -3693,6 +3702,33 @@ mod tests {
             }
             Ok(clean)
         });
+        assert!(matches!(
+            result,
+            Err(DomainError::Html(
+                laravel_rust_purifier::PurifierError::UnstableFragment
+            ))
+        ));
+    }
+
+    #[test]
+    fn purifier_refuses_a_recheck_that_changes_the_verified_tree() {
+        let input = "<p>First</p></aside><p>Second</p>";
+        let joined = "<p>First</p><p>Second</p>";
+        let mut rechecks = 0;
+        let result = purify_wiki_with(input, false, &mut |html, transport| {
+            use laravel_rust_purifier::PurifierError::ResourceLimit;
+
+            if html == joined && rechecks == 1 {
+                rechecks += 1;
+                return Ok("<p>First</p><p>Changed</p>".into());
+            }
+            if html == joined || html == input {
+                rechecks += usize::from(html == joined);
+                return Err(ResourceLimit.into());
+            }
+            purify_wiki_batch(html, transport)
+        });
+        assert_eq!(rechecks, 2);
         assert!(matches!(
             result,
             Err(DomainError::Html(

@@ -139,7 +139,6 @@ enum TreeEvent {
 pub(super) struct ExpectedTree {
     shells: Vec<TreeEvent>,
     children: Vec<TreeEvent>,
-    pieces: usize,
     valid: bool,
 }
 
@@ -149,7 +148,6 @@ impl ExpectedTree {
         let mut tree = Self {
             shells: Vec::new(),
             children: Vec::new(),
-            pieces: 1,
             valid: false,
         };
         for shell in chain {
@@ -188,7 +186,6 @@ impl ExpectedTree {
 
     pub(super) fn graft(&mut self, mut other: Self) {
         self.valid = self.valid && other.valid && self.shells == other.shells;
-        self.pieces += other.pieces;
         if let (Some(TreeEvent::Text(tail)), Some(TreeEvent::Text(head))) =
             (self.children.last_mut(), other.children.first())
         {
@@ -208,13 +205,7 @@ impl ExpectedTree {
         }
     }
 
-    pub(super) fn verify(mut self, html: &str) -> DomainResult<()> {
-        if self.pieces < 2 {
-            return Ok(());
-        }
-        if !self.valid || !self.shells.is_empty() {
-            return Err(UnstableFragment.into());
-        }
+    pub(super) fn deduplicate_ids(&mut self) {
         let mut ids = HashSet::new();
         for event in &mut self.children {
             if let TreeEvent::Open(_, attrs) = event {
@@ -224,6 +215,12 @@ impl ExpectedTree {
                         || ids.insert(attr.value.to_string())
                 });
             }
+        }
+    }
+
+    pub(super) fn verify(&self, html: &str) -> DomainResult<()> {
+        if !self.valid || !self.shells.is_empty() {
+            return Err(UnstableFragment.into());
         }
         // The assembled bytes must parse to the tree described by the accepted
         // pieces in the reader's context. The purifier is responsible for policy enforcement.
