@@ -129,6 +129,8 @@ MIT, so it must contain nothing derived from the upstream's code. Split the work
 - The README's `Provenance` section and `NOTICE` say the port is an independent implementation that
   contains no code from the upstream (the kit generates both; `oss-check` requires them). Don't call it
   "clean-room".
+- The README, the docs index and the package descriptions lead with "Independent Rust implementation of
+  the behaviour of `vendor/package`" (or "Independent Go implementation…"), never "port of".
 
 ## Porting one package to Rust and Go in parallel
 
