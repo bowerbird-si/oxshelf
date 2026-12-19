@@ -463,13 +463,10 @@ async fn get(repo: &Repository, actor: &UserContext, key: EntityKey) -> DomainRe
             .await?
             .map(|row| (row.entity, row.data)),
         Page => {
-            let mut page = repo
+            let page = repo
                 .visible_page(actor, key.id)
                 .await?
                 .ok_or(DomainError::NotFound)?;
-            page.html = oxshelf_core::references::PageIncludeParser::new(repo, actor)
-                .render_api(&page)
-                .await?;
             return Ok(page_json(&page));
         }
     }

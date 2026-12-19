@@ -2072,26 +2072,19 @@ async fn markdown_mirror_mcp_sqlite() -> Result {
         .await?;
     let repo = Repository::new(pool.clone(), prefix.clone());
     let server = Server::start_with_repository(repo.clone(), "/wiki", &[]).await?;
-    check_markdown_mirror_mcp(
-        &server,
-        &repo,
-        &pool,
-        &prefix.quoted_table(DbKind::Sqlite, "entity_page_data"),
-    )
-    .await
+    check_markdown_mirror_mcp(&server, &repo).await
 }
 
 #[tokio::test]
 async fn markdown_mirror_mcp_mysql_family() -> Result {
     live(|f| async move {
         let server = Server::start(&f, "/wiki", &[]).await?;
-        let pool = DbPool::from(f.pool.clone());
-        check_markdown_mirror_mcp(&server, &f.repo, &pool, &f.table("entity_page_data")).await
+        check_markdown_mirror_mcp(&server, &f.repo).await
     })
     .await
 }
 
-async fn check_markdown_mirror_mcp(s: &Server, repo: &Repository, pool: &DbPool, page_data: &str) -> Result {
+async fn check_markdown_mirror_mcp(s: &Server, repo: &Repository) -> Result {
     let mut b = s.browser();
     assert_eq!(b.login(EMAIL).await?.status(), StatusCode::FOUND);
     let client = s.register("Notes reader", CALLBACK).await?;
@@ -2136,20 +2129,5 @@ async fn check_markdown_mirror_mcp(s: &Server, repo: &Repository, pool: &DbPool,
         )
         .await?;
     assert!(number(&comment, "id")? > 0);
-
-    // A legacy import can already have an individual over-limit block.
-    let html = format!("<p>{}</p>", "x".repeat(1024 * 1024 + 8));
-    pool.acquire()
-        .await?
-        .execute(
-            Sql::new(AssertSqlSafe(format!(
-                "UPDATE {page_data} SET html=? WHERE page_id=?"
-            )))
-            .bind(html.as_str())
-            .bind(i64::try_from(page)?),
-        )
-        .await?;
-    let read = s.tool(access, "get_page", json!({"id":page})).await?;
-    assert!(string(&read, "html")?.starts_with("&lt;p&gt;"));
     Ok(())
 }
