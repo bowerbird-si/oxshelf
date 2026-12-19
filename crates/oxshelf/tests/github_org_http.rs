@@ -811,6 +811,70 @@ async fn github_only_code_refuses_expiry_tampering_and_mfa_reset_and_has_a_separ
 }
 
 #[tokio::test]
+async fn github_only_code_is_revoked_by_every_password_write() -> Result<()> {
+    live(|fixture| async move {
+        let server = Server::start(&fixture, github_only_env(), None, None).await?;
+        let config = github_cli_config(&fixture, github_only_env())?;
+        let repo = &fixture.repo;
+        let epoch = || async {
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                repo.external_session_candidate(1, None)
+                    .await?
+                    .ok_or("missing fixture admin")?
+                    .security_epoch(),
+            )
+        };
+        let email = repo.user_context(1).await?.user().email.clone();
+        for write in ["admin replacement", "own change", "reset"] {
+            let output = github_cli(&fixture, &config, &["oxshelf:sign-in-code", "--id=1"]).await?;
+            let code = extract_code(&output)?.to_owned();
+            let before = epoch().await?;
+            let admin = repo.user_context(1).await?;
+            match write {
+                "admin replacement" => {
+                    let patch = oxshelf_core::api_admin::UserPatch {
+                        password: Some("replacement-password-1"),
+                        ..Default::default()
+                    };
+                    repo.patch_user(&admin, 1, &patch).await?;
+                }
+                "own change" => {
+                    repo.change_password(&admin, "replacement-password-1", "replacement-password-2")
+                        .await?;
+                }
+                _ => {
+                    let (stored, token) = repo
+                        .create_password_reset(&email)
+                        .await?
+                        .ok_or("no reset issued")?;
+                    assert!(
+                        repo.consume_password_reset(&stored, &token, "replacement-password-3")
+                            .await?
+                    );
+                }
+            }
+            assert_eq!(
+                epoch().await?,
+                before + 1,
+                "{write} must advance the security epoch"
+            );
+            let mut client = server.client();
+            let csrf = client.get("/login/code").await?.token()?.to_owned();
+            let response = client
+                .post_form("/login/code", &[("_token", &csrf), ("code", &code)])
+                .await?;
+            assert_eq!(
+                response.location()?,
+                "/login/code",
+                "{write} must revoke the code"
+            );
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn github_only_refuses_default_bookstack_credentials_until_operator_replacement() -> Result<()> {
     live(|fixture| async move {
         let users = fixture.table("users");

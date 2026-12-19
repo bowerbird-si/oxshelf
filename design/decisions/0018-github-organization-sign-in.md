@@ -284,6 +284,10 @@ route would only add surface.
 - **One use.** Bumping the epoch makes the code single use and ends the user's other sessions. Codes
   issued at the same epoch are siblings: redeeming one invalidates the rest. A code consumed by a login
   that then fails after the commit is spent; the operator runs the command again.
+- **Revocation.** Every password write advances the epoch in the same transaction: a reset, an admin
+  replacing it, `bookstack:create-admin --initial`, and a member changing their own (whose current session
+  is rebound to the new epoch). So do an MFA reset and a redeemed code. Each one revokes the account's
+  outstanding codes.
 - **MFA.** If the device is lost, the operator runs `bookstack:reset-mfa` first. If the user's role
   requires MFA and they have none, enrolment ends the pending login, as it does for every sign-in method,
   so the operator issues a second code after enrolment.

@@ -473,6 +473,9 @@ impl Repository {
             if email_changed || input.password.is_some() {
                 self.clear_invites(&mut tx, id).await?;
             }
+            if input.password.is_some() {
+                self.advance_security_epoch_on(&mut tx, id).await?;
+            }
             if let Some(roles) = roles {
                 self.sync_user_roles(&mut tx, id, roles).await?;
             }
@@ -720,6 +723,7 @@ impl Repository {
             self.mcp_oauth()
                 .revoke_all_for_user_on(&mut tx, id, time::OffsetDateTime::now_utc())
                 .await?;
+            self.advance_security_epoch_on(&mut tx, id).await?;
             id
         } else {
             self.insert_user(
@@ -939,13 +943,7 @@ impl Repository {
         let mut tx = self.begin_domain().await?;
         let user = self.lock_account(&mut tx, id).await?;
         self.guard_admin(&mut tx, id, None, actor).await?;
-        let epoch = self.security_epoch_on(&mut tx, id).await?;
-        let epoch = epoch
-            .checked_add(1)
-            .ok_or_else(|| sqlx::Error::Protocol("security epoch overflow".into()))?;
-        crate::settings::SettingsRepo::new(self)
-            .set_on(&mut tx, &security_epoch_key(id), &serde_json::json!(epoch))
-            .await?;
+        self.advance_security_epoch_on(&mut tx, id).await?;
         let mfa_values = self.table("mfa_values");
         crate::db::query(AssertSqlSafe(format!("DELETE FROM {mfa_values} WHERE user_id=?")))
             .bind(id)
@@ -1000,12 +998,7 @@ impl Repository {
         if now() >= claims.expires_at() || epoch != claims.epoch() {
             return Ok(None);
         }
-        let next = epoch
-            .checked_add(1)
-            .ok_or_else(|| sqlx::Error::Protocol("security epoch overflow".into()))?;
-        crate::settings::SettingsRepo::new(self)
-            .set_on(&mut tx, &security_epoch_key(id), &serde_json::json!(next))
-            .await?;
+        let next = self.advance_security_epoch_on(&mut tx, id).await?;
         tx.commit().await?;
         Ok(Some(next))
     }
@@ -1024,6 +1017,20 @@ impl Repository {
                 .parse()
                 .map_err(|_| sqlx::Error::Protocol("invalid security epoch".into()))
         })
+    }
+
+    /// Advances the account's security epoch, ending its sessions and outstanding sign-in codes.
+    // Callers hold the account row lock for the lifetime of the transaction.
+    pub(crate) async fn advance_security_epoch_on(&self, db: &mut DbConn, id: u32) -> sqlx::Result<u64> {
+        let next = self
+            .security_epoch_on(db, id)
+            .await?
+            .checked_add(1)
+            .ok_or_else(|| sqlx::Error::Protocol("security epoch overflow".into()))?;
+        crate::settings::SettingsRepo::new(self)
+            .set_on(db, &security_epoch_key(id), &serde_json::json!(next))
+            .await?;
+        Ok(next)
     }
 
     pub(crate) async fn lock_account(&self, db: &mut DbConn, id: u32) -> DomainResult<User> {

@@ -951,6 +951,7 @@ impl Repository {
         .execute(&mut *tx)
         .await?;
         self.clear_invites(&mut tx, id).await?;
+        self.advance_security_epoch_on(&mut tx, id).await?;
         crate::db::query(AssertSqlSafe(format!(
             "DELETE FROM {table} WHERE LOWER(email)=LOWER(?)"
         )))
@@ -1002,6 +1003,9 @@ impl Repository {
     }
 
     /// Changes a member's own password after verifying the current hash.
+    ///
+    /// Advances the account's security epoch by one, which ends its other sessions and any outstanding
+    /// sign-in codes. A caller that keeps the current session rebinds it to the new epoch.
     ///
     /// ```no_run
     /// # async fn example(repo: &oxshelf_core::repository::Repository) -> oxshelf_core::DomainResult<()> {
@@ -1055,6 +1059,7 @@ impl Repository {
         .execute(&mut *tx)
         .await?;
         self.clear_invites(&mut tx, actor.id()).await?;
+        self.advance_security_epoch_on(&mut tx, actor.id()).await?;
         tx.commit().await?;
         Ok(())
     }

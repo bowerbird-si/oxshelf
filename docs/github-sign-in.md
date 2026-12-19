@@ -168,7 +168,7 @@ OxShelf uses the GitHub access token only for these requests. It never logs, sto
 - **Allowed email domains.** If you restrict registration to certain email domains, the restriction applies
   to that verified address.
 - **An email that's already taken** by an account without GitHub connected refuses the sign-in, as before.
-  Its owner signs in another way and connects GitHub.
+  Its owner signs in another way (in GitHub-only mode, with a sign-in code) and connects GitHub.
 - **MFA** works as for every other sign-in. A role that requires MFA asks for it after GitHub.
 
 ## GitHub as the only sign-in
@@ -192,6 +192,9 @@ from their account, because that would lock them out. Email confirmation still w
 signs anyone in.
 
 Passwords already stored on accounts stay in the database, but nothing accepts them while the mode is on.
+Admins can still create an account by hand. The form asks for a password, which is just as unusable; the
+person signs in once with a [sign-in code](#the-way-back-in-sign-in-codes) and connects GitHub on "My
+account".
 Sessions from before the mode end at their next request when an organization list is set.
 
 ## When someone leaves
@@ -227,7 +230,8 @@ enter it on, `<APP_URL>/login/code`:
 - **It works once, within 15 minutes.** It's long, because it carries a full cryptographic signature:
   paste it, don't type it.
 - **It never travels in a URL**, so it can't leak into proxy logs or link previews.
-- **It signs the person out everywhere else**, and codes issued earlier for them stop working.
+- **It signs the person out everywhere else**, and codes issued earlier for them stop working. A password
+  change or reset, or an MFA reset, also cancels their outstanding codes.
 - **MFA still applies.** If the MFA device is lost, run `oxshelf bookstack:reset-mfa --email=<email>` first.
   If the person's role requires MFA and they have none yet, they set it up, and then need a second code.
 - **It needs `APP_KEY`.** Codes are signed with a key derived from it, and nothing is stored.

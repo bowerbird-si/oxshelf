@@ -26,6 +26,12 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
   - The mode refuses to start while BookStack's seeded administrator account still accepts its
     default password.
 
+### Changed
+
+- Every password write (a reset, an administrator replacing it, `bookstack:create-admin --initial`, a
+  member changing their own) now advances the account's security epoch, which also revokes outstanding
+  sign-in codes. Other sessions already ended on a password change; a member's own session stays signed in.
+
 ## [0.3.1] - 2026-12-18
 
 ### Added
