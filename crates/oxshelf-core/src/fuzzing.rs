@@ -921,13 +921,14 @@ pub fn mirror_document(data: &[u8]) {
     }
 }
 
-/// Compares an accepted batched wiki fragment with the same fragment in one call.
+/// Compares unrepaired fragments across sanitizer paths and checks that accepted
+/// repaired fragments can be purified again with the same batch limit.
 ///
 /// ~~~
 /// oxshelf_core::fuzzing::wiki_purifier_batches(b"<p id='section'>One</p><p id='section'>Two</p>");
 /// ~~~
 pub fn wiki_purifier_batches(data: &[u8]) {
-    use crate::entities::{purify_wiki_with_test_limit, wiki_batch_cleaner};
+    use crate::entities::{purify_wiki_with_test_limit, wiki_batch_cleaner, wiki_parses_without_repairs};
 
     if data.len() > 16 * 1024 {
         return;
@@ -935,13 +936,15 @@ pub fn wiki_purifier_batches(data: &[u8]) {
     let Ok(input) = std::str::from_utf8(data) else {
         return;
     };
-    let Ok(single) = wiki_batch_cleaner(input)(input) else {
-        return;
-    };
-    // Small seeds can still force a boundary without making every call fail.
+    let unrepaired = wiki_parses_without_repairs(input);
+    let single = wiki_batch_cleaner(input)(input);
+    // Small seeds can force boundaries, and a single enclosing block can
+    // legitimately exceed these artificial limits even when one call fits.
     for nodes in [3, 18] {
         if let Ok(split) = purify_wiki_with_test_limit(input, nodes) {
-            assert_eq!(split, single);
+            if unrepaired {
+                assert!(matches!(&single, Ok(html) if html == &split));
+            }
             assert!(matches!(purify_wiki_with_test_limit(&split, nodes), Ok(repeated) if repeated == split));
         }
     }

@@ -64,6 +64,16 @@ async fn exercise(kind: DbKind) -> Result {
             folder.path().join("second.md"),
             "# Second\n\n## Details\n\nHello.",
         )?;
+        // An unknown tag the author never closes inside a list item.
+        let inventory = format!(
+            concat!(
+                "# Workshop inventory\n\n{}\n",
+                "| Part | Quantity |\n| --- | --- |\n| Spool | 3 |\n\n",
+                "| Tray | Label |\n| --- | --- |\n| 1 | Thread |\n"
+            ),
+            "- Compare sample <job> with tray <n> and record <id>\n".repeat(4_300)
+        );
+        fs::write(folder.path().join("inventory.md"), inventory)?;
         let options = Options::default();
         let slug = &book.entity.slug;
         let dry = run(
@@ -77,10 +87,10 @@ async fn exercise(kind: DbKind) -> Result {
             },
         )
         .await?;
-        assert_eq!(dry.pages.created, 2);
+        assert_eq!(dry.pages.created, 3);
         assert!(repo.resolve_link(&actor, 1).await?.is_none());
         let first = run(&repo, &actor, slug, folder.path(), &options).await?;
-        assert_eq!(first.pages.created, 2);
+        assert_eq!(first.pages.created, 3);
         let pages = repo.list_visible_entities(&actor, EntityType::Page).await?;
         let guide = pages
             .iter()
@@ -90,6 +100,15 @@ async fn exercise(kind: DbKind) -> Result {
             .iter()
             .find(|row| row.name == "Second")
             .ok_or("second missing")?;
+        let inventory = pages
+            .iter()
+            .find(|row| row.name == "Workshop inventory")
+            .ok_or("inventory missing")?;
+        let inventory = repo.page(inventory.key.id).await?.ok_or("inventory missing")?;
+        assert_eq!(inventory.html.matches("<li>").count(), 4_300);
+        assert_eq!(inventory.html.matches("<table>").count(), 2);
+        assert!(inventory.html.contains("<td>Spool</td>"));
+
         let old = repo.page(guide.key.id).await?.ok_or("guide missing")?;
         assert!(old.html.contains(&format!("/link/{}#details", second.key.id)));
         assert_eq!(old.revision_count, 1);
@@ -115,7 +134,7 @@ async fn exercise(kind: DbKind) -> Result {
         } else {
             run(&repo, &actor, slug, folder.path(), &options).await?
         };
-        assert_eq!(repeat.pages.unchanged, 2);
+        assert_eq!(repeat.pages.unchanged, 3);
         let same = repo.page(guide.key.id).await?.ok_or("guide missing")?;
         assert_eq!(same.entity.updated_at, old.entity.updated_at);
         assert_eq!(same.revision_count, old.revision_count);

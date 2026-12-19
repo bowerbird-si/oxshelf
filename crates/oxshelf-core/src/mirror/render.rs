@@ -50,7 +50,6 @@ pub struct Prepared {
     /// ~~~
     pub anchors: Anchors,
     html: PreparedHtml,
-    allow_batching: bool,
 }
 
 #[derive(Debug)]
@@ -113,7 +112,7 @@ fn root(doc: &Document) -> NodeRef<'_> {
 pub fn prepare(path: &str, body: &str, title: Option<&str>) -> Result<Prepared, RenderError> {
     let error = |error| RenderError::Content(path.into(), error);
     let html = crate::markdown::render_markdown(body).map_err(error)?;
-    let (doc, allow_batching) = crate::entities::parse_wiki_source(&html);
+    let (doc, unrepaired) = crate::entities::parse_wiki_source(&html);
     let root = root(&doc);
     let leading = root
         .children()
@@ -159,19 +158,19 @@ pub fn prepare(path: &str, body: &str, title: Option<&str>) -> Result<Prepared, 
     let has_links = !candidates.is_empty() && doc.select(LINK_ATTRIBUTES).exists();
     let (html, anchors) = if candidates.is_empty() {
         (PreparedHtml::Pending(original), Anchors::new())
-    } else if has_links && allow_batching && !body.contains('<') {
+    } else if has_links && unrepaired && !body.contains('<') {
         // With no raw HTML, Markdown generates explicit, independent blocks.
         // Keep each anchor's whole top-level block, including all its wrapper
         // tags. Generated IDs are unique, so omitted blocks cannot claim them.
         // This leaves the expensive full-page pass for after link rewriting.
         let blocks = anchor_blocks(&doc);
-        let clean = clean_html(path, &blocks, true)?;
+        let clean = clean_html(path, &blocks)?;
         (
             PreparedHtml::Pending(original),
             surviving_anchors(&clean, candidates),
         )
     } else {
-        let html = clean_html(path, &original, allow_batching)?;
+        let html = clean_html(path, &original)?;
         let anchors = surviving_anchors(&html, candidates);
         let original_with_links = has_links.then_some(original);
         (
@@ -186,7 +185,6 @@ pub fn prepare(path: &str, body: &str, title: Option<&str>) -> Result<Prepared, 
         name: name.into(),
         anchors,
         html,
-        allow_batching,
     })
 }
 
@@ -259,9 +257,9 @@ fn surviving_anchors(html: &str, candidates: AnchorCandidates) -> Anchors {
         .collect()
 }
 
-fn clean_html(file: &str, html: &str, allow_batching: bool) -> Result<String, RenderError> {
+fn clean_html(file: &str, html: &str) -> Result<String, RenderError> {
     let html =
-        super::purify(html, allow_batching).map_err(|error| RenderError::Content(file.into(), error))?;
+        crate::entities::purify_wiki(html).map_err(|error| RenderError::Content(file.into(), error))?;
     if html.len() > MAX_HTML_BYTES {
         return Err(RenderError::HtmlLimit(file.into()));
     }
@@ -802,7 +800,7 @@ pub fn rewrite<'target>(
     }
     // Link edits can replace images with text and change URL attributes.
     // The wiki policy permits IDs on neither links nor images.
-    clean_html(file, &root(&doc).inner_html(), page.allow_batching)
+    clean_html(file, &root(&doc).inner_html())
 }
 
 #[cfg(test)]
@@ -938,7 +936,7 @@ mod tests {
     }
 
     #[test]
-    fn oversized_markdown_with_repaired_raw_html_names_the_file() {
+    fn oversized_markdown_with_repaired_raw_html_is_accepted() -> Result<(), RenderError> {
         let body = format!(
             "# Large\n\n<div><table>caption<tr><td>cell</table></div>\n\n{}",
             "Paragraph.\n\n".repeat(4_300)
@@ -953,12 +951,10 @@ mod tests {
                 |_| None,
                 &mut LinkReport::default(),
             )
-        });
-        assert!(matches!(
-            html,
-            Err(RenderError::Content(path, crate::DomainError::Html(laravel_rust_purifier::PurifierError::ResourceLimit)))
-                if path == "large.md"
-        ));
+        })?;
+        assert_eq!(html.matches("<p>Paragraph.</p>").count(), 4_300);
+        assert!(html.contains("<td>cell</td>"));
+        Ok(())
     }
 
     #[test]

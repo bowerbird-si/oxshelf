@@ -210,10 +210,6 @@ pub(crate) fn parse_wiki_source(input: &str) -> (dom_query::Document, bool) {
     wiki_fragment::parse(input, false)
 }
 
-pub(crate) fn purify_wiki_once(input: &str) -> DomainResult<String> {
-    wiki_batch_cleaner(input)(input)
-}
-
 // Legacy REST reads can contain individual blocks that cannot be sanitized.
 // Keep those blocks as inert text and sanitize the rest of the page normally.
 pub(crate) fn purify_wiki_for_legacy_read(input: &str) -> DomainResult<String> {
@@ -221,30 +217,59 @@ pub(crate) fn purify_wiki_for_legacy_read(input: &str) -> DomainResult<String> {
 }
 
 fn purify_wiki_with_fallback(input: &str, escape_oversized: bool) -> DomainResult<String> {
-    purify_wiki_with(input, escape_oversized, &mut wiki_batch_cleaner(input))
+    purify_wiki_with(input, escape_oversized, &mut purify_wiki_batch)
 }
 
-/// Uses a single purifier call when it fits. On overflow, refuses markup that
-/// needs HTML parser repairs, then purifies whole pieces in their original
-/// element context. The first retained occurrence of each ID wins across the
-/// joined output, including the start tags of split elements.
+/// Pages within the purifier's limits use one call. For input html5ever parses
+/// without repairs, batching produces the same bytes as a single purifier
+/// pass, including IDs.
+///
+/// For over-limit input html5ever repairs, every piece on the strict path is
+/// complete purifier output in the same chain of parent elements, whose start
+/// tags come from the purifier. The first retained occurrence of each ID wins
+/// across the assembled page. Purifying the assembled output again in batches
+/// returns the same bytes.
 fn purify_wiki_with(
     input: &str,
     escape_oversized: bool,
-    purify: &mut impl FnMut(&str) -> DomainResult<String>,
+    purify: &mut impl FnMut(&str, bool) -> DomainResult<String>,
 ) -> DomainResult<String> {
+    let (mut output, repaired) = purify_wiki_pass(input, escape_oversized, purify)?;
+    if !repaired || escape_oversized {
+        return Ok(output);
+    }
+
+    // Rejoining repaired markup can change which serialization the next
+    // pass uses. For example, a discarded transport attribute can leave the
+    // whole page free of transport markers. Return a fixed point of the
+    // normal preparation path under the same resource limits.
+    const MAX_RECHECKS: usize = 3;
+    for _ in 0..MAX_RECHECKS {
+        let (next, _) = purify_wiki_pass(&output, false, purify)?;
+        if next == output {
+            return Ok(output);
+        }
+        output = next;
+    }
+    Err(laravel_rust_purifier::PurifierError::UnstableFragment.into())
+}
+
+fn purify_wiki_pass(
+    input: &str,
+    escape_oversized: bool,
+    purify: &mut impl FnMut(&str, bool) -> DomainResult<String>,
+) -> DomainResult<(String, bool)> {
     use laravel_rust_purifier::PurifierError;
 
+    let transport = wiki_uses_transport(input);
+    let mut clean = |html: &str| purify(html, transport);
     if input.len() <= PURIFIER_BYTES {
-        match purify(input) {
+        match clean(input) {
             Err(DomainError::Html(PurifierError::ResourceLimit)) => {}
-            result => return result,
+            result => return result.map(|html| (html, false)),
         }
     }
     let (document, unrepaired) = wiki_fragment::parse(input, true);
-    if !unrepaired {
-        return Err(PurifierError::ResourceLimit.into());
-    }
     // HTML parsing consumes the first line feed immediately inside pre and
     // listing, and DOM serialization doesn't put it back.
     for node in document.select("pre, listing").nodes() {
@@ -255,18 +280,26 @@ fn purify_wiki_with(
             node.prepend_child(&document.tree.new_text("\n"));
         }
     }
-    let output = purify_wiki_children(document.html_root(), &mut Vec::new(), escape_oversized, purify)?;
-    Ok(unique_wiki_ids(output.html))
+    let output = purify_wiki_children(
+        document.html_root(),
+        &mut Vec::new(),
+        escape_oversized,
+        &mut clean,
+    )?;
+    Ok((unique_wiki_ids(output.html), !unrepaired))
+}
+
+pub(crate) fn wiki_parses_without_repairs(input: &str) -> bool {
+    wiki_fragment::parse(input, true).1
 }
 
 pub(crate) fn purify_wiki_with_test_limit(input: &str, nodes: usize) -> DomainResult<String> {
-    let mut clean = wiki_batch_cleaner(input);
-    purify_wiki_with(input, false, &mut |html| {
+    purify_wiki_with(input, false, &mut |html, transport| {
         let doc = dom_query::Document::fragment(html);
         if doc.html_root().descendants_it().count() > nodes {
             return Err(laravel_rust_purifier::PurifierError::ResourceLimit.into());
         }
-        clean(html)
+        purify_wiki_batch(html, transport)
     })
 }
 
@@ -530,13 +563,17 @@ pub(crate) fn retained_wiki_ids(html: &str) -> impl Iterator<Item = &str> {
 // attributes in inert namespaces. Transport the two wiki data fields and
 // restore fixed disabled controls and serialized DOM attributes after sanitizing.
 pub(crate) fn wiki_batch_cleaner(page: &str) -> impl FnMut(&str) -> DomainResult<String> + use<> {
+    let transport = wiki_uses_transport(page);
+    move |input| purify_wiki_batch(input, transport)
+}
+
+fn wiki_uses_transport(page: &str) -> bool {
     // Use the same serialization in every batch, including those with no
     // controls of their own.
     let lowercase = page.to_ascii_lowercase();
-    let transport = ["<input", "drawio-diagram", "data-oxshelf-"]
+    ["<input", "drawio-diagram", "data-oxshelf-"]
         .iter()
-        .any(|needle| lowercase.contains(needle));
-    move |input| purify_wiki_batch(input, transport)
+        .any(|needle| lowercase.contains(needle))
 }
 
 fn purify_wiki_batch(input: &str, transport: bool) -> DomainResult<String> {
@@ -3324,6 +3361,29 @@ mod tests {
     fn single_wiki_pass(input: &str) -> DomainResult<String> {
         wiki_batch_cleaner(input)(input)
     }
+
+    fn wiki_tag_names(html: &str) -> std::collections::BTreeSet<String> {
+        dom_query::Document::fragment(html)
+            .html_root()
+            .descendants_it()
+            .filter_map(|node| node.node_name().map(|name| name.to_string()))
+            .collect()
+    }
+
+    fn assert_repaired_wiki_batches(input: &str, nodes: usize) -> DomainResult<()> {
+        let (doc, unrepaired) = wiki_fragment::parse(input, true);
+        assert!(!unrepaired, "{input}");
+        assert!(doc.html_root().descendants_it().count() > nodes);
+        let single = single_wiki_pass(input)?;
+        let split = purify_wiki_with_test_limit(input, nodes)?;
+        assert_eq!(purify_wiki_with_test_limit(&split, nodes)?, split);
+        assert!(
+            wiki_tag_names(&split).is_subset(&wiki_tag_names(&single)),
+            "{input} yielded {split}; single pass yielded {single}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn slugs_and_fallback() {
         assert_eq!(SlugGenerator::slugify("À propos @ Work"), "a-propos-at-work");
@@ -3382,17 +3442,17 @@ mod tests {
                     "<div class='section' id='section'>{}</div>",
                     block.repeat(repeats)
                 );
+                assert!(wiki_fragment::parse(&input, true).1, "{input}");
                 let single = single_wiki_pass(&input)?;
                 assert_eq!(purify_wiki(&input)?, single);
                 let mut splits = 0;
-                let mut clean = wiki_batch_cleaner(&input);
-                let split = purify_wiki_with(&input, false, &mut |html| {
+                let split = purify_wiki_with(&input, false, &mut |html, transport| {
                     let doc = dom_query::Document::fragment(html);
                     if doc.html_root().descendants_it().count() > 8 {
                         splits += 1;
                         return Err(laravel_rust_purifier::PurifierError::ResourceLimit.into());
                     }
-                    clean(html)
+                    purify_wiki_batch(html, transport)
                 })?;
                 assert!(splits > 0);
                 assert_eq!(split, single, "{block} repeated {repeats} times");
@@ -3446,6 +3506,7 @@ mod tests {
                 }.unwrap();
             }
             let input = format!("<div id='id-0'>{input}</div>");
+            assert!(wiki_fragment::parse(&input, true).1, "{input}");
             let split = purify_wiki_with_test_limit(&input, 18)?;
             assert_eq!(split, single_wiki_pass(&input)?, "case {case}: {input}");
             assert_eq!(purify_wiki_with_test_limit(&split, 18)?, split, "case {case}");
@@ -3457,40 +3518,72 @@ mod tests {
                 3 => "</aside>",
                 _ => "<p>unclosed",
             };
-            let broken = format!("{input}{malformed}<p>marker</p>");
-            assert!(
-                matches!(
-                    purify_wiki_with_test_limit(&broken, 4),
-                    Err(DomainError::Html(
-                        laravel_rust_purifier::PurifierError::ResourceLimit
-                    ))
-                ),
-                "{broken}"
-            );
+            let broken = format!("{input}{malformed}{}", "<p>marker</p>".repeat(10));
+            assert_repaired_wiki_batches(&broken, 18)?;
         }
         Ok(())
     }
 
     #[test]
-    fn purifier_refuses_parser_repairs_only_when_batching() -> DomainResult<()> {
+    fn purifier_batches_parser_repairs() -> DomainResult<()> {
         for input in [
             "<div><table>caption<tr><td>cell</table><p>marker</p></div>",
             "<div><p><b>first<i>next</b> last</i><p>marker</p></div>",
             "<div><p>unclosed",
             "<div><p>one</p></aside><p>two</p></div>",
             "<table><tr><td>implied table group</td></tr></table><p>marker</p>",
+            "<ul><li>Record tray <id></li></ul><p data-oxshelf-note='draft'>Spool<br>Thread</p>",
         ] {
             assert_eq!(purify_wiki(input)?, single_wiki_pass(input)?);
-            assert!(
-                matches!(
-                    purify_wiki_with_test_limit(input, 2),
-                    Err(DomainError::Html(
-                        laravel_rust_purifier::PurifierError::ResourceLimit
-                    ))
-                ),
-                "{input}"
-            );
+            let input = format!("{input}{}", "<p>Other content</p>".repeat(8));
+            assert_repaired_wiki_batches(&input, 10)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn purifier_batches_a_large_table_with_an_implied_body() -> DomainResult<()> {
+        let html = format!("<table>{}</table>", "<tr><td>Cell</td></tr>".repeat(3_000));
+        assert!(!wiki_fragment::parse(&html, true).1);
+        assert!(matches!(
+            single_wiki_pass(&html),
+            Err(DomainError::Html(
+                laravel_rust_purifier::PurifierError::ResourceLimit
+            ))
+        ));
+        let clean = purify_wiki(&html)?;
+        assert!(clean.starts_with("<table><tbody>"));
+        assert_eq!(clean.matches("<td>Cell</td>").count(), 3_000);
+        assert_eq!(purify_wiki(&clean)?, clean);
+        Ok(())
+    }
+
+    #[test]
+    fn purifier_batches_markdown_with_unclosed_unknown_tags_in_list_items() -> DomainResult<()> {
+        let markdown = format!(
+            concat!(
+                "# Workshop inventory\n\n{}\n",
+                "| Part | Quantity |\n| --- | --- |\n| Spool | 3 |\n\n",
+                "| Tray | Label |\n| --- | --- |\n| 1 | Thread |\n"
+            ),
+            "- Compare sample <job> with tray <n> and record <id>\n".repeat(4_300)
+        );
+        let html = crate::markdown::render_markdown(&markdown)?;
+        assert!(!wiki_fragment::parse(&html, true).1);
+        assert!(matches!(
+            single_wiki_pass(&html),
+            Err(DomainError::Html(
+                laravel_rust_purifier::PurifierError::ResourceLimit
+            ))
+        ));
+        let clean = purify_wiki(&html)?;
+        assert_eq!(clean.matches("<li>").count(), 4_300);
+        assert_eq!(clean.matches("<table>").count(), 2);
+        assert!(clean.contains("<td>Spool</td>"));
+        for tag in ["<job>", "<n>", "<id>"] {
+            assert!(!clean.contains(tag));
+        }
+        assert_eq!(purify_wiki(&clean)?, clean);
         Ok(())
     }
 
@@ -3545,7 +3638,7 @@ mod tests {
         ] {
             let single = single_wiki_pass(input)?;
             let mut batches = 0;
-            let split = purify_wiki_with(input, false, &mut |html| {
+            let split = purify_wiki_with(input, false, &mut |html, _| {
                 let doc = dom_query::Document::fragment(html);
                 let count = doc.select(selector).length();
                 if count > 1 {

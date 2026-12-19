@@ -1,4 +1,4 @@
-//! HTML fragments that can be split without serializing parser repairs.
+//! Parse HTML fragments and track whether the tree reflects source markup without repairs.
 
 use dom_query::Document;
 use html5ever::{
@@ -105,7 +105,7 @@ pub(super) fn parse(input: &str, scripting_enabled: bool) -> (Document, bool) {
     let source = tokenizer.sink;
     let document = source.tree.sink.finish();
     // Optional end tags and implied table groups can go unreported by the
-    // tree builder. A split must not turn them into explicit source markup.
+    // tree builder. Track them because serializing them changes source markup.
     let unrepaired = source.balanced.get()
         && source.open.into_inner().is_empty()
         && document.errors.borrow().is_empty()
