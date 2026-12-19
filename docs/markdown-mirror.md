@@ -372,16 +372,17 @@ refused file with its reason:
   and split very long text, tables or raw HTML blocks.
 
 The sanitizer works on a whole page at once and refuses a page over its limits, as OxShelf 0.3 does, in the
-editor and the API as well as in the mirror. On a page with a task list, the sanitizer measures the HTML after
-an internal rewrite in which a non-breaking space takes six bytes (`&nbsp;`) instead of two; if that alone
-takes the page over 1 MiB, the message reports another limit. Large tables reach the node limit long before 1
-MiB: every row, cell and run of text is a node. One refused page stops the whole run, so run `--dry-run`
-first: it lists every page over the limits, each with its size, in one pass. Larger pages are tracked in
-[#58](https://github.com/bowerbird-si/oxshelf/issues/58).
+mirror and, when content filtering is on (the default), in the editor and the API. On a page with a task list,
+the sanitizer measures the HTML after an internal rewrite in which a non-breaking space takes six bytes
+(`&nbsp;`) instead of two; if that alone takes the page over 1 MiB, the message reports another limit. Large
+tables reach the node limit long before 1 MiB: every row, cell and run of text is a node. One refused page
+stops the whole run, so run `--dry-run` first: it lists every page over the limits, each with its size, in one
+pass. Larger pages are tracked in [#58](https://github.com/bowerbird-si/oxshelf/issues/58).
 
 A page that is already stored can still be over the limits, for example after renaming another page rewrote
-the links in it. As in 0.3, the reader cannot show such a page and shows an error instead; the REST API
-returns it sanitized in parts, and a block split in two loses its formatting after the split
+the links in it. As in 0.3, the reader cannot show such a page and shows an error instead. The REST API
+returns it through 0.3's fallback, which sanitizes it in parts: formatting can be lost after a split, and a
+part that still cannot be sanitized comes back as escaped text
 ([#61](https://github.com/bowerbird-si/oxshelf/issues/61)).
 
 In raw HTML, a `<pre>` block that starts with a blank line is stored with it, but the reader can show the

@@ -163,17 +163,22 @@ The folder becomes one book, so every relative link between its files can resolv
 
 - The body is rendered by the same Markdown dialect as OxShelf's Markdown editor (CommonMark, tables, task
   lists, strikethrough, raw HTML), then transformed (sections 7 and 8), then sanitized by the wiki HTML
-  purifier. The purifier always runs for mirrored pages, whatever the content filtering setting.
+  purifier. The purifier always runs for mirrored pages, whatever the content filtering setting. The mirror
+  then saves the page through the ordinary save path, which sanitizes it again when content filtering is on
+  (the default). The second pass keeps the tree; when the first pass removed the last transport marker, it
+  can change how void elements are spelled (package issue #57).
 - The purifier sanitizes a page in one call and limits that call: 1 MiB, 8,192 nodes, and further limits on
   tokens, attributes, nesting depth and output size. A page over any of them is refused, as in 0.3, on every
-  write path. For a mirrored page that is a run error naming the file, its size in bytes, its approximate node
-  count and the two limits; the node count is approximate because the purifier keeps its own count private and
-  the mirror parses the page itself. The planner gathers every file's errors before it stops, so one
-  `--dry-run` lists every such page. In transport mode (below) the purifier receives the HTML as the transport
-  rewrite serializes it, where a non-breaking space is `&nbsp;`, six bytes instead of two; the mirror reports
-  the bytes it generated, so a page refused only for that reason is reported as meeting another limit. Tests
-  cover both sides of the real boundaries (8,188 and 8,189 nodes, 1,048,576 and 1,048,577 bytes) and pages
-  inside both that meet another limit.
+  write path that sanitizes: the mirror always, other writes when content filtering is on (the default; with
+  filtering off, OxShelf stores HTML as given, as 0.3 does). For a mirrored page that is a run error naming
+  the file, its size in bytes, its approximate node count and the two limits; the node count is approximate
+  because the purifier keeps its own count private and the mirror parses the page itself. The planner gathers
+  every file's errors before it stops, so one `--dry-run` lists every such page. In transport mode (below) the
+  purifier receives the HTML as the transport rewrite serializes it, where a non-breaking space is `&nbsp;`,
+  six bytes instead of two; the mirror reports the bytes it generated, so a page refused only for that reason
+  is reported as meeting another limit. Tests cover both sides of the real boundaries (8,188 and 8,189 nodes,
+  1,048,576 and 1,048,577 bytes) and pages inside both that meet another limit; the other limits are tested on
+  the refusing side only.
 - Sanitizing large pages in parts was built and reviewed for this release and left out of it: four review
   rounds found faults in how the parts were joined, the last two after the design had been tightened. Package
   issue [#58](https://github.com/bowerbird-si/oxshelf/issues/58) tracks it, with the requirements those rounds

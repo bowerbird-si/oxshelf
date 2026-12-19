@@ -516,8 +516,9 @@ This document describes the security boundaries, threats, and mitigations for `o
     `validate_frontmatter` (16 KiB, eight levels).
   - Bodies always pass the wiki HTML purifier, whatever the content filtering setting; input over its
     per-call limits is refused, as in 0.3, and the run fails naming the file; generated IDs are restricted to
-    the purifier's ID alphabet. Every page is sanitized in one purifier call, so the stored page is purifier
-    output as a whole (ADR 0017, section 6).
+    the purifier's ID alphabet. Each purifier call covers the whole page, so the stored page is whole-page
+    purifier output, plus transport mode's checkbox, diagram and line-feed restoration, as in 0.3 (ADR 0017,
+    section 6).
   - Fragments resolve only against IDs that survive purification, so no link points at an anchor the
     stored page lacks.
   - Identity keys are namespaced (`id:`, `path:`, `chapter:`, `folder:`), duplicates fail the run, exact
