@@ -325,7 +325,8 @@ has its own. It must never let a restriction lapse silently:
   (skipped entries, unknown status values, dropped queries), up to 10,000 of each with a count of the
   rest. The report is written after the commit. Exit codes: 0 done (with or without unresolved links),
   1 failed with nothing saved (file, database or I/O error, refused page, unwritable preview), 2 usage
-  error, 3 saved but the report could not be written; the message for 3 says the changes were saved.
+  error, 3 the run finished but the report could not be written. The message for 3 says what holds: the
+  changes were saved, the book already matched the folder, or the book is detached.
 
 ### 11. Schema
 

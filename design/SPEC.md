@@ -634,8 +634,8 @@ a Git checkout updated on a timer, then the mirror).
   bytes parse to the tree the pieces describe (ADR 0017, section 6).
 - **Report:** `--dry-run` prints the plan and writes nothing; every run reports created, updated, moved,
   removed and unchanged entries and the unresolved links (up to 10,000 of each kind, then a count); exit
-  codes are 0 done, 1 failed with nothing saved, 2 usage error, 3 saved but the report could not be
-  written (`--json` for machines).
+  codes are 0 done, 1 failed with nothing saved, 2 usage error, 3 finished (anything changed is saved) but
+  the report could not be written (`--json` for machines).
   A run plans without the domain lock and applies in one domain transaction, so an unchanged folder never
   blocks writers once the book is claimed (the first run claims it, even for an empty folder) and a failure
   leaves nothing half-done.

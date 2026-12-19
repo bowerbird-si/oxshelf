@@ -13,7 +13,9 @@ on the server, updates it and runs the mirror on a timer ([recipe](#keep-the-boo
 
 1. Create an empty book in the web UI and set its permissions. New pages inherit the book's permissions,
    so restrict the book before the first run, not after it.
-2. Preview the run. `--dry-run` reads and checks everything and writes nothing:
+2. Preview the run. `--dry-run` reads and checks the folder, shows what the run would do, and writes
+   nothing. Permissions are checked only when a run applies, so a preview can succeed where the run is
+   then refused:
 
    ```shellscript
    oxshelf mirror:markdown /srv/docs/handbook --book=handbook --dry-run
@@ -129,10 +131,11 @@ one, otherwise its path. It also follows these changes and keeps the page, its I
 permissions:
 
 - a file that gains or loses an `id`;
-- a file renamed or moved without changes to its content, unless another file without an `id` has the same
-  content;
+- a file without an `id` renamed or moved without changes to its content, as long as no other renamed, new
+  or removed file without an `id` has exactly the same content;
 - a `README.md` that appears in or disappears from a deeper folder;
-- a folder renamed with most of its files.
+- a folder renamed, when more than half of the files in the new folder that the mirror recognises from
+  earlier runs came from the old folder.
 
 A file without an `id` that is renamed and edited in the same change becomes a new page, and the old page
 goes to the recycle bin. Give an `id` to pages that people link to from outside the book, so their links
@@ -211,7 +214,7 @@ recycle bin keep working.
 
 Restrict parts of a mirrored book as you would any other: set permissions on a chapter or page. The mirror
 never changes permissions. A page or chapter keeps its ID, and so its permissions, across content
-updates, renames and moves.
+updates and across the renames and moves the mirror recognises ([Renames and identity](#renames-and-identity)).
 
 Removal is the one case where a restriction could lapse. If a restricted chapter's folder is removed, or
 renamed beyond recognition, and comes back, its new chapter would start without the restriction. So a run
@@ -245,10 +248,10 @@ same as JSON for scripts.
 | 0 | Done: applied, unchanged, previewed or detached. Unresolved links do not change the code. | Read the report for unresolved links. |
 | 1 | The run failed: a file, database or I/O error, a refused page, or a preview that could not be written. Nothing was saved. | Fix what the message names, then run again. |
 | 2 | A usage error: unknown book, bad option, a different `--id-key`. Nothing was saved. | Correct the command. |
-| 3 | The run finished and its changes are saved, but the report could not be written. | Find out why the output failed, for example a full disk or a closed pipe. The book is current; the next run reports what changed since. |
+| 3 | The run finished and anything it changed is saved, but the report could not be written. | Find out why the output failed, for example a full disk or a closed pipe. The book is current; the next run reports what changed since. |
 
 A run is one database transaction. It either applies completely or not at all. Exit code 3 is the only
-failure that follows saved changes.
+failure after which changes may have been saved.
 
 ## Keep the book current with a timer
 
@@ -305,11 +308,19 @@ How it works:
 
 - The `ExecStart` lines run in order, and a line that fails stops the rest. The book changes only when the
   mirror line saves a run: exit code 0, or 3 when only the report could not be written.
-- `fetch`, `reset --hard` and `clean -ffdx` make the checkout match the remote branch exactly, also after
-  the branch was rewritten or rewound. The clean step is needed because the mirror publishes every Markdown
-  file in the folder, tracked or not: it removes untracked and ignored files, including nested
-  repositories. Use this recipe only for a clone that serves the mirror alone: it discards local commits,
+- `fetch`, `reset --hard` and `clean -ffdx` make the checkout match the remote branch exactly (submodules
+  aside, see below), also after the branch was rewritten or rewound. The clean step is needed because the
+  mirror publishes every Markdown file in the folder, tracked or not: it removes untracked and ignored
+  files, including nested repositories. Use this recipe only for a clone that serves the mirror alone: it discards local commits,
   changes and files without asking.
+- The recipe does not update Git submodules: after the reset, a submodule's files stay at their old commit,
+  and the mirror publishes them. If the folder contains submodules, add these two lines after the clean
+  step:
+
+  ```ini
+  ExecStart=/usr/bin/git -C /srv/docs/handbook-repo submodule update --init --recursive --force
+  ExecStart=/usr/bin/git -C /srv/docs/handbook-repo submodule foreach --recursive git clean -ffdx --quiet
+  ```
 - Runs find the book by its slug. Renaming a mirrored book changes its slug, so later runs no longer reach
   it: it keeps its pages and its claim, and stays read-only until you detach it. An empty book that takes
   over the old slug is claimed by the next run.
