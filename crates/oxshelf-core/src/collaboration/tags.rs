@@ -348,13 +348,7 @@ impl<'a> TagRepo<'a> {
     }
 }
 
-// Entity writers already holding the domain lock may write in their own transaction.
-pub(crate) async fn write_tags(
-    repo: &Repository,
-    db: &mut crate::db::DbConn,
-    key: EntityKey,
-    tags: &[Tag],
-) -> DomainResult<()> {
+pub(crate) fn normalize_tags(tags: &[Tag]) -> DomainResult<Vec<(&str, &str)>> {
     let tags: Vec<_> = tags
         .iter()
         .map(|t| (t.name.trim(), t.value.trim()))
@@ -366,6 +360,17 @@ pub(crate) async fn write_tags(
     {
         return Err(DomainError::Invalid("tag name or value is too long"));
     }
+    Ok(tags)
+}
+
+// Entity writers already holding the domain lock may write in their own transaction.
+pub(crate) async fn write_tags(
+    repo: &Repository,
+    db: &mut crate::db::DbConn,
+    key: EntityKey,
+    tags: &[Tag],
+) -> DomainResult<()> {
+    let tags = normalize_tags(tags)?;
     let table = repo.table("tags");
     crate::db::query(AssertSqlSafe(format!(
         "DELETE FROM {table} WHERE entity_id=? AND entity_type=?"

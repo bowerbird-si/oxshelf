@@ -27,6 +27,7 @@ laravel-rust-mcp-oauth.workspace = true
 ulid = "1"
 laravel-rust-purifier = "0.3"
 laravel-rust-markdown-core = "0.1"
+laravel-rust-yaml-core = "0.1"
 laravel-rust-html-to-markdown = "0.3"
 laravel-rust-image = "0.4"
 laravel-rust-pdf-core = "0.3"

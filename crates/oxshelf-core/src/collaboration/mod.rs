@@ -4,6 +4,7 @@ mod comments;
 mod personal;
 mod preferences;
 mod tags;
+pub(crate) use tags::normalize_tags;
 
 pub use comment_tree::{CommentBranch, CommentTree};
 pub use comments::{Comment, CommentChange, CommentRepo, MentionParser};

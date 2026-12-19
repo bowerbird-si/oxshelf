@@ -5,4 +5,5 @@
 //! # Ok::<(), oxshelf_core::mirror::scan::ScanError>(())
 //! ```
 
+pub mod front_matter;
 pub mod scan;

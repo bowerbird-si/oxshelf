@@ -3071,6 +3071,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "laravel-rust-yaml-core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "indexmap",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "laravel-vite-rust"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3855,6 +3866,7 @@ dependencies = [
  "laravel-rust-purifier",
  "laravel-rust-saml2-core",
  "laravel-rust-socialite-providers-core",
+ "laravel-rust-yaml-core",
  "log",
  "md-5",
  "oxshelf-mail",
