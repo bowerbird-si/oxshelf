@@ -928,7 +928,7 @@ pub fn mirror_document(data: &[u8]) {
 /// oxshelf_core::fuzzing::wiki_purifier_batches(b"<p id='section'>One</p><p id='section'>Two</p>");
 /// ~~~
 pub fn wiki_purifier_batches(data: &[u8]) {
-    use crate::entities::{purify_wiki_with_test_limit, wiki_batch_cleaner, wiki_parses_without_repairs};
+    use crate::entities::{purify_wiki_unbatched, purify_wiki_with_test_limit, wiki_parses_without_repairs};
 
     if data.len() > 16 * 1024 {
         return;
@@ -937,7 +937,7 @@ pub fn wiki_purifier_batches(data: &[u8]) {
         return;
     };
     let unrepaired = wiki_parses_without_repairs(input);
-    let single = wiki_batch_cleaner(input)(input);
+    let single = purify_wiki_unbatched(input);
     // Small seeds can force boundaries, and a single enclosing block can
     // legitimately exceed these artificial limits even when one call fits.
     for nodes in [3, 18] {

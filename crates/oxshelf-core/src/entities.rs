@@ -260,6 +260,11 @@ fn purify_wiki_with(
 ) -> DomainResult<String> {
     let (mut output, tree) = purify_wiki_pass(input, escape_oversized, purify)?;
     let Some(tree) = tree.filter(|_| !escape_oversized) else {
+        // Removing the final transport marker can change the serialization
+        // used on read. Normalize the entire page in its new mode.
+        if wiki_uses_transport(&output) != wiki_uses_transport(input) {
+            return purify_wiki_pass(&output, escape_oversized, purify).map(|(html, _)| html);
+        }
         return Ok(output);
     };
 
@@ -663,9 +668,14 @@ pub(crate) fn retained_wiki_ids(html: &str) -> impl Iterator<Item = &str> {
 // The published purifier deliberately drops form controls and only accepts custom
 // attributes in inert namespaces. Transport the two wiki data fields and
 // restore fixed disabled controls and serialized DOM attributes after sanitizing.
-pub(crate) fn wiki_batch_cleaner(page: &str) -> impl FnMut(&str) -> DomainResult<String> + use<> {
-    let transport = wiki_uses_transport(page);
-    move |input| purify_wiki_batch(input, transport)
+pub(crate) fn purify_wiki_unbatched(input: &str) -> DomainResult<String> {
+    let transport = wiki_uses_transport(input);
+    let output = purify_wiki_batch(input, transport)?;
+    let output_transport = wiki_uses_transport(&output);
+    if output_transport != transport {
+        return purify_wiki_batch(&output, output_transport);
+    }
+    Ok(output)
 }
 
 fn wiki_uses_transport(page: &str) -> bool {
@@ -3462,7 +3472,7 @@ mod tests {
     use super::*;
 
     fn single_wiki_pass(input: &str) -> DomainResult<String> {
-        wiki_batch_cleaner(input)(input)
+        purify_wiki_unbatched(input)
     }
 
     fn wiki_tag_names(html: &str) -> std::collections::BTreeSet<String> {
@@ -3507,8 +3517,39 @@ mod tests {
             "<pre><code class='language-mermaid'>flowchart LR</code></pre>",
             "Loose <em>text</em><!-- comment --><p>Unclosed <strong>markup",
         ] {
-            assert_eq!(purify_wiki(input)?, single_wiki_pass(input)?);
+            let (_, stored) = ContentOptions::default().prepare(input)?;
+            assert_eq!(stored, single_wiki_pass(input)?);
+            assert_eq!(ContentOptions::prepare_for_read(&stored)?, stored);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn purifier_normalizes_pages_when_the_last_transport_marker_is_removed() -> DomainResult<()> {
+        let input = "<p data-oxshelf-note='draft'>A<br>B</p>";
+        let (_, stored) = ContentOptions::default().prepare(input)?;
+        assert_eq!(stored, "<p>A<br />B</p>");
+        assert_eq!(ContentOptions::prepare_for_read(&stored)?, stored);
+
+        let page = input.repeat(8);
+        let batched = purify_wiki_with_test_limit(&page, 6)?;
+        assert_eq!(batched, stored.repeat(8));
+        assert_eq!(batched, single_wiki_pass(&page)?);
+        assert_eq!(ContentOptions::prepare_for_read(&batched)?, batched);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_bare_void_elements_use_the_read_serialization_on_resave() -> DomainResult<()> {
+        let legacy = "<p>A<br>B</p>";
+        let read = ContentOptions::prepare_for_read(legacy)?;
+        assert_eq!(read, "<p>A<br />B</p>");
+        assert_eq!(
+            wiki_fragment::reader_fragment(legacy).select("p").html(),
+            wiki_fragment::reader_fragment(&read).select("p").html(),
+        );
+        let (_, stored) = ContentOptions::default().prepare(legacy)?;
+        assert_eq!(stored, read);
         Ok(())
     }
 
@@ -3537,6 +3578,13 @@ mod tests {
             "<ul><li>Outer<ul><li>Inner</li><li><em>Another</em></li></ul></li></ul>",
             "<ol start='3' id='section'><li>First</li><li>Second</li></ol>",
             "<p id='section'>Repeated</p>",
+            "<pre>
+
+Notes</pre>",
+            "<listing>
+
+Notes</listing>",
+            "<p data-oxshelf-note='draft'>First<br>Second</p>",
             "<figure class='photo'><img src='/sample.png'><figcaption>A &amp; B</figcaption></figure>",
             "<p><input type='checkbox' checked>Done <input type='checkbox'>Next</p>",
             "<div drawio-diagram='drawing &amp; label'></div><span data-oxshelf-checkbox='checked'>label</span>",
@@ -3558,6 +3606,7 @@ mod tests {
                 })?;
                 assert!(splits > 0);
                 assert_eq!(split, single, "{block} repeated {repeats} times");
+                assert_eq!(ContentOptions::prepare_for_read(&split)?, split);
             }
         }
         Ok(())
@@ -3668,11 +3717,14 @@ mod tests {
                     });
                 }
                 let id = rng.random_range(0..5);
-                match rng.random_range(0..5) {
+                match rng.random_range(0..8) {
                     0 => write!(input, "<h2 id='id-{id}'>A &amp; B</h2>"),
                     1 => write!(input, "<p id='id-{id}' class='x'>&lt;em&gt; id=\"id-{id}\"</p>"),
                     2 => write!(input, "<ul id='id-{id}'><li>One<ul id='id-2'><li>Two</li></ul></li><li>Three</li></ul>"),
                     3 => write!(input, "<table id='id-{id}'><tbody><tr><td><table id='id-0'><tbody><tr><td>Cell</td></tr></tbody></table></td></tr><tr><td>More</td></tr></tbody></table>"),
+                    4 => write!(input, "<pre>\n\nNotes</pre>"),
+                    5 => write!(input, "<listing>\n\nNotes</listing>"),
+                    6 => write!(input, "<p data-oxshelf-note='draft'>First<br>Second</p>"),
                     _ => write!(input, "<div id='id-{id}'><p id='id-1'>One</p><p id='id-0'>Two</p></div>"),
                 }.unwrap();
             }
@@ -3683,6 +3735,7 @@ mod tests {
             let split = purify_wiki_with_test_limit(&input, 18)?;
             assert_eq!(split, single_wiki_pass(&input)?, "case {case}: {input}");
             assert_eq!(purify_wiki_with_test_limit(&split, 18)?, split, "case {case}");
+            assert_eq!(ContentOptions::prepare_for_read(&split)?, split, "case {case}");
 
             let malformed = match rng.random_range(0..5) {
                 0 => "<table>caption<tr><td>cell</table>",
@@ -3707,7 +3760,9 @@ mod tests {
             "<table><tr><td>implied table group</td></tr></table><p>marker</p>",
             "<ul><li>Record tray <id></li></ul><p data-oxshelf-note='draft'>Spool<br>Thread</p>",
         ] {
-            assert_eq!(purify_wiki(input)?, single_wiki_pass(input)?);
+            let (_, stored) = ContentOptions::default().prepare(input)?;
+            assert_eq!(stored, single_wiki_pass(input)?);
+            assert_eq!(ContentOptions::prepare_for_read(&stored)?, stored);
             let input = format!("{input}{}", "<p>Other content</p>".repeat(8));
             assert_repaired_wiki_batches(&input, 10)?;
         }
