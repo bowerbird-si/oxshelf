@@ -4441,6 +4441,10 @@ async fn large_pages_publish_read_and_export() -> Result {
         ("Many bytes", markdown_html, false),
     ] {
         let page = wiki.page(name, "wysiwyg", &html, None).await?;
+        assert!(
+            oxshelf_core::entities::ContentOptions::prepare_for_read(&page.html)? == page.html,
+            "{name} stored HTML changed on read"
+        );
         let path = wiki.path(&page);
         let response = wiki
             .request(Method::GET, &path, None, Some(SESSION), false)
@@ -6291,6 +6295,10 @@ async fn markdown_mirror_publishes_and_exports_a_large_table() -> Result {
         .find(|row| row.book_id == Some(wiki.book.key.id))
         .ok_or("missing mirrored page")?;
     let page = wiki.repo.page(row.key.id).await?.ok_or("missing mirrored page")?;
+    assert!(
+        oxshelf_core::entities::ContentOptions::prepare_for_read(&page.html)? == page.html,
+        "mirrored HTML changed on read"
+    );
     let response = wiki
         .client
         .get(format!("{}/api/pages/{}", wiki.base, row.key.id))
