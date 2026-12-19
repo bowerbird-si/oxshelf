@@ -10,7 +10,7 @@ use oxshelf_core::{
     collaboration::{CommentRepo, Favourites, TagRepo, WatchLevel, Watches},
     config::OxShelfConfig,
     db::{DbKind, DbPool, Sql},
-    entities::{ContainerInput, CopyInput},
+    entities::{ContainerInput, ContentOptions, CopyInput},
     exports::{ImportRepo, ImportUploadError},
     media::{ImageService, MediaStorage, PageImageKind},
     mirror::apply::{Error as MirrorError, Options, detach, run},
@@ -227,6 +227,80 @@ async fn assert_empty_folder_claim(
 #[tokio::test]
 async fn sqlite() -> Result {
     exercise(DbKind::Sqlite).await
+}
+
+#[tokio::test]
+async fn reference_rewrite_can_grow_a_stored_page_past_the_sanitizer_limit() -> Result {
+    const LIMIT: usize = 1_048_576;
+    let ns = multi_engine::Namespace::create(DbKind::Sqlite).await?;
+    let pool = DbPool::connect(ns.kind, ns.url.as_str(), 2).await?;
+    let prefix = ns.prefix("reference_limit_")?;
+    schema::migrate_db(&pool, &prefix).await?;
+    let repo = Repository::new(pool, prefix).with_domain_hook(ReferenceUpdater::default());
+    let actor = repo.user_context(1).await?;
+    let book = repo
+        .create_book(
+            &actor,
+            &ContainerInput {
+                name: "Notes",
+                ..Default::default()
+            },
+        )
+        .await?;
+    let target = repo
+        .create_page(
+            &actor,
+            book.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("A"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(target.entity.slug, "a");
+    let href = format!("/books/{}/page/a", book.entity.slug);
+    let link = format!(r#"<p><a href="{href}">A</a></p>"#);
+    // Keep a closing tag near the legacy reader's midpoint after the rewrite.
+    let first = "x".repeat(LIMIT / 2 - link.len() - 64);
+    let last = "y".repeat(LIMIT - 4 - link.len() - first.len() - 14);
+    let html = format!("{link}<p>{first}</p><p>{last}</p>");
+    let source = repo
+        .create_page(
+            &actor,
+            book.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("Source"),
+                editor: Some("wysiwyg"),
+                html: Some(&html),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert!(source.html == html);
+    assert_eq!(source.html.len(), LIMIT - 4);
+    assert_eq!(source.revision_count, 1);
+
+    let renamed = repo
+        .update_page(
+            &actor,
+            target.entity.key.id,
+            &PageInput {
+                name: Some("A much longer title for the target page"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(renamed.entity.slug, "a-much-longer-title-for-the-target-page");
+    let new_href = format!("/books/{}/page/{}", book.entity.slug, renamed.entity.slug);
+    let stored = repo.page(source.entity.key.id).await?.ok_or("missing source")?;
+    assert!(stored.html == source.html.replace(&href, &new_href));
+    assert_eq!(stored.html.len(), LIMIT - 4 + new_href.len() - href.len());
+    assert!(stored.html.len() > LIMIT);
+    assert_eq!(stored.revision_count, 2);
+    assert!(ContentOptions::prepare_for_read(&stored.html)? == stored.html);
+    Ok(())
 }
 
 #[tokio::test]
