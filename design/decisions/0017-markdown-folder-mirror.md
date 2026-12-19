@@ -162,7 +162,12 @@ The folder becomes one book, so every relative link between its files can resolv
   input over either limit is split into whole top-level nodes, purified in batches within the limits, and
   joined. Publication and every later preparation (reader, heading discovery, wikilink decoration, REST,
   MCP, exports) use it, so a page that publishes also reads and exports. A single top-level node over the
-  limits fails as before; for a mirrored page that is a run error naming the file.
+  limits is split one level further, up to eight levels: its children are purified in batches inside a
+  copy of its own start tags (`<table><tbody>` for rows, `<ul>` for items), each batch's output must keep
+  that wrapper path, and the pieces are joined inside the start tags the purifier produced. A large table
+  or list therefore publishes; only a node that cannot be split (one paragraph or code block over the
+  limits) fails, which for a mirrored page is a run error naming the file. Without this, one long table
+  in one file would stop every run.
 - Mirrored pages are stored as HTML pages: the page's `markdown` column stays empty, so every read path sees
   the same rewritten links and heading IDs. Consequences, documented in the guide:
   - REST and MCP page reads return the HTML and an empty `markdown` field;
@@ -271,12 +276,13 @@ The mirror never reads or writes entity permissions, and it must never let a res
 
 ### 10. Plan, apply and report
 
-- Every run first builds a plan in memory without writing: scan, parse, render, match, and compare with the
-  database. Pages to be created get symbolic IDs, so the plan (and `--dry-run`) can show links between new
+- Every run first builds a plan in memory without writing and without the domain lock: scan, parse,
+  render, match, and compare with the database. A plan with nothing to do ends the run there, so an
+  unchanged folder never blocks writers. Pages to be created get symbolic IDs, so the plan (and `--dry-run`) can show links between new
   pages, cycles included. Any file error stops the run here, listing every error found, with exit 1.
 - `--dry-run` prints the plan and writes nothing.
-- Applying happens in one domain transaction: the plan is checked again under the lock (the claim
-  included), new pages are inserted as drafts so every page has an ID, links are resolved to those IDs,
+- Applying happens in one domain transaction: under the lock the mirror reads the live state again (the
+  claim included) and plans again if it differs from the state the first plan was built on; new pages are inserted as drafts so every page has an ID, links are resolved to those IDs,
   content is published (one revision per new page), placement is updated, removed files go to the recycle
   bin (children moved first, empty chapters last), references are refreshed for every page whose outgoing
   links changed once all targets are published, and the transaction commits. An empty plan commits

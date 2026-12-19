@@ -515,8 +515,10 @@ This document describes the security boundaries, threats, and mitigations for `o
     `laravel-rust-yaml-core` with its alias, depth and size limits; front matter must also pass
     `validate_frontmatter` (16 KiB, eight levels).
   - Bodies always pass the wiki HTML purifier, whatever the content filtering setting; input over its
-    per-call limits is purified in whole top-level blocks on every read and write path; generated IDs are
-    restricted to the purifier's ID alphabet.
+    per-call limits is purified in whole top-level blocks on every read and write path, and a single block
+    over the limits is purified in batches of its children inside a copy of its own start tags (eight
+    levels at most), keeping only output whose wrapper path survived; generated IDs are restricted to the
+    purifier's ID alphabet.
   - Identity keys are namespaced (`id:`, `path:`, `chapter:`, `folder:`), duplicates fail the run, exact
     matches are reserved before any fallback, and a record is matched at most once. The mirror only touches entities recorded in its own tables, inside the one book it claimed;
     claiming requires an existing, empty book whose permissions the operator set beforehand.

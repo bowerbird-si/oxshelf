@@ -628,10 +628,12 @@ webhook or network request is involved, and keeping the folder current is the op
 - **Safety:** the walk opens every folder and file relative to its parent's handle without following
   symbolic links, enforces entry, size and depth limits, and runs no command. Front matter and link
   handling have fuzz targets (T40). Pages over the purifier's per-call limits are sanitized in whole
-  top-level blocks, on every read and write path.
+  top-level blocks, and a single oversized table or list in batches of its rows or items, on every read and
+  write path.
 - **Report:** `--dry-run` prints the plan and writes nothing; every run reports created, updated, moved,
   removed and unchanged entries and every unresolved link; errors exit non-zero (`--json` for machines).
-  A run applies in one domain transaction, so a failure leaves nothing half-done.
+  A run plans without the domain lock and applies in one domain transaction, so an unchanged folder never
+  blocks writers and a failure leaves nothing half-done.
 - **Storage:** additive `oxshelf_mirrors` and `oxshelf_mirror_entries` tables in the `oxshelf_migrations`
   ledger on SQLite, PostgreSQL, MySQL and MariaDB.
 
