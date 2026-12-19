@@ -1367,6 +1367,7 @@ impl Repository {
                 let access = PermissionApplicator::new(self, actor);
                 access.require(db, &parent, Permission::View).await?;
                 access.require(db, &parent, Permission::ChapterCreate).await?;
+                self.require_mirror_editable(db, parent.key).await?;
             }
             _ => return Err(DomainError::Invalid("invalid container parent")),
         }
@@ -1614,6 +1615,11 @@ impl Repository {
             row = moved;
             activities.extend(activity);
         }
+        if key.kind == EntityType::Chapter
+            || matches!(&input, ContainerWrite::Full(input) if key.kind == EntityType::Book && input.sort_rule_id.is_some())
+        {
+            self.require_mirror_editable(db, key).await?;
+        }
         if let Some(name) = input.name() {
             self.rename(db, &mut row, name).await?;
         }
@@ -1830,6 +1836,8 @@ impl Repository {
         if (source.book_id, source.chapter_id.filter(|id| *id != 0)) == (Some(book), chapter)
             && (key.kind != EntityType::Page || self.page_parent_on(db, key.id).await?.is_none())
         {
+            self.require_mirror_editable(db, key).await?;
+            self.require_mirror_destination(db, book, parent.key).await?;
             return Ok((source, None));
         }
         let moved_children = if key.kind == EntityType::Page {
@@ -1841,6 +1849,8 @@ impl Repository {
         } else {
             Vec::new()
         };
+        self.require_mirror_editable(db, key).await?;
+        self.require_mirror_destination(db, book, parent.key).await?;
         let destination_chapter = if key.kind == EntityType::Chapter {
             Some(key.id)
         } else {
@@ -2019,6 +2029,7 @@ impl Repository {
                     Permission::ChapterCreate
                 };
                 access.require(db, &parent, permission).await?;
+                self.require_mirror_destination(db, book, parent.key).await?;
                 Some(self.next_priority(db, book, input.chapter_id).await?)
             }
             _ => return Err(DomainError::Invalid("invalid copy destination")),
@@ -2693,6 +2704,7 @@ impl Repository {
             .await?;
         self.require_conversion(db, actor, &chapter).await?;
         let pages = self.lock_conversion_pages(db, actor, &chapter).await?;
+        self.require_mirror_editable(db, chapter.key).await?;
         let (book, activity) = self.convert_chapter_on(db, actor, &chapter, &pages, None).await?;
         tx.commit_with_activities([&activity]).await?;
         Ok(book)
@@ -2740,6 +2752,7 @@ impl Repository {
                 plans.push((chapter, pages));
             }
 
+            self.require_mirror_editable(db, book.key).await?;
             let shelf = self
                 .insert_conversion_container(db, actor, &book, EntityType::Shelf)
                 .await?;

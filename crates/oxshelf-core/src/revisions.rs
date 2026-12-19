@@ -252,10 +252,10 @@ impl Repository {
             return Err(DomainError::Forbidden);
         }
         let mut tx = self.begin_domain().await?;
-        let id = self.insert_initial_page(&mut tx, actor, book, chapter).await?;
+        let id = self
+            .insert_initial_page(&mut tx, actor, book, chapter, parent)
+            .await?;
         if let Some(parent) = parent {
-            self.validate_sub_page_parent_on(&mut tx, actor, book, chapter, parent)
-                .await?;
             self.reparent_page_on(&mut tx, id, Some(parent)).await?;
         }
         let mut draft = self.page_on(&mut tx, id).await?;
@@ -360,10 +360,10 @@ impl Repository {
         parent: Option<u64>,
     ) -> DomainResult<Page> {
         let mut tx = self.begin_domain().await?;
-        let id = self.insert_initial_page(&mut tx, actor, book, chapter).await?;
+        let id = self
+            .insert_initial_page(&mut tx, actor, book, chapter, parent)
+            .await?;
         if let Some(parent) = parent {
-            self.validate_sub_page_parent_on(&mut tx, actor, book, chapter, parent)
-                .await?;
             self.reparent_page_on(&mut tx, id, Some(parent)).await?;
         }
         let initial = self.page_on(&mut tx, id).await?;
@@ -386,11 +386,17 @@ impl Repository {
         actor: &UserContext,
         book: u64,
         chapter: Option<u64>,
+        page_parent: Option<u64>,
     ) -> DomainResult<u64> {
         let parent = self.lock_parent(db, book, chapter).await?;
         let access = PermissionApplicator::new(self, actor);
         access.require(db, &parent, Permission::View).await?;
         access.require(db, &parent, Permission::PageCreate).await?;
+        if let Some(id) = page_parent {
+            self.validate_sub_page_parent_on(db, actor, book, chapter, id)
+                .await?;
+        }
+        self.require_mirror_destination(db, book, parent.key).await?;
         let (html, markdown, canonical) = self
             .page_template_with_doc_on(db, actor, parent.key, book, chapter)
             .await?;
@@ -419,7 +425,11 @@ impl Repository {
     ) -> DomainResult<u64> {
         let pages = self.table("entity_page_data");
 
-        let editor = SettingsRepo(self).get_on(db, "app-editor").await?;
+        let editor = if self.mirror_write {
+            serde_json::Value::String("wysiwyg".into())
+        } else {
+            SettingsRepo(self).get_on(db, "app-editor").await?
+        };
         let id = self
             .entity_insert(
                 db,
@@ -913,6 +923,7 @@ impl Repository {
         } else {
             access.require(&mut tx, &page.entity, Permission::Update).await?;
         }
+        self.require_mirror_editable(&mut tx, key(page_id)).await?;
         let previous = page.entity.clone();
         let published_snapshot = page.clone();
         self.apply_page_input(actor, &mut page, input)?;
@@ -1439,6 +1450,8 @@ impl Repository {
             .editable_page(&mut tx, actor, page_id, Permission::View)
             .await?;
         if !page.draft {
+            self.require_editable_mirror_after_view(&mut tx, actor, &page.entity)
+                .await?;
             return Err(DomainError::Invalid("page is already published"));
         }
         let book = page.entity.book_id.ok_or(DomainError::NotFound)?;
@@ -1451,6 +1464,9 @@ impl Repository {
         if let Some(id) = page_parent {
             self.validate_sub_page_parent_on(&mut tx, actor, book, chapter, id)
                 .await?;
+        }
+        self.require_mirror_destination(&mut tx, book, parent.key).await?;
+        if let Some(id) = page_parent {
             self.reparent_page_on(&mut tx, page_id, Some(id)).await?;
         }
         let (page, activity) = self.publish_on(&mut tx, actor, page, input, None).await?;
@@ -1844,6 +1860,7 @@ impl Repository {
         } else {
             0
         };
+        self.require_mirror_editable(&mut tx, key(page_id)).await?;
         let (page, activity) = self
             .update_version(
                 &mut tx,
@@ -1898,6 +1915,29 @@ impl Repository {
             actor.require(Permission::TemplatesManage)?;
         }
         Ok(())
+    }
+
+    pub(crate) async fn write_mirror_version(
+        &self,
+        db: &mut DbConn,
+        actor: &UserContext,
+        page: Page,
+        input: &PageInput<'_>,
+    ) -> DomainResult<ActivityEvent> {
+        let (_, activity) = self
+            .update_version(
+                db,
+                actor,
+                page,
+                input,
+                VersionUpdate::Publish {
+                    clear_draft: false,
+                    record_metadata: false,
+                },
+                VersionSource::Input,
+            )
+            .await?;
+        Ok(activity)
     }
 
     async fn update_version(
@@ -2103,6 +2143,26 @@ impl Repository {
             access.require(db, &row, action).await?;
         }
         self.page_on(db, id).await
+    }
+
+    // Some draft operations ordinarily check only visibility. Disclose a
+    // mirrored source to callers who also hold the page's update permission.
+    async fn require_editable_mirror_after_view(
+        &self,
+        db: &mut DbConn,
+        actor: &UserContext,
+        page: &Entity,
+    ) -> DomainResult<()> {
+        if !self.mirror_write
+            && let Some(source_path) =
+                crate::mirror::store::mirrored_source_path(db, &self.prefix, page.key).await?
+        {
+            PermissionApplicator::new(self, actor)
+                .require(db, page, Permission::Update)
+                .await?;
+            return Err(DomainError::MirroredReadOnly { source_path });
+        }
+        Ok(())
     }
 
     async fn write_page(&self, db: &mut DbConn, actor: &UserContext, page: &Page) -> DomainResult<()> {
@@ -2369,6 +2429,7 @@ impl Repository {
         let current = self
             .editable_page(&mut tx, actor, page, Permission::Update)
             .await?;
+        self.require_mirror_editable(&mut tx, key(page)).await?;
         check_revision_count(expected_revision_count, &current)?;
         let old = self.revision_on(&mut tx, page, revision, "version").await?;
         let summary = format!(
@@ -2416,6 +2477,7 @@ impl Repository {
         let mut tx = self.begin_domain().await?;
         self.editable_page(&mut tx, actor, page, Permission::Delete)
             .await?;
+        self.require_mirror_editable(&mut tx, key(page)).await?;
         let table = self.table("page_revisions");
         let latest: Option<u32> = crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT id FROM {table} WHERE page_id=? AND type=? ORDER BY created_at{},id DESC LIMIT 1",
@@ -2507,6 +2569,8 @@ impl Repository {
     ) -> DomainResult<()> {
         let mut tx = self.begin_domain().await?;
         let current_page = self.editable_page(&mut tx, actor, page, Permission::View).await?;
+        self.require_editable_mirror_after_view(&mut tx, actor, &current_page.entity)
+            .await?;
         if !actor.is_guest() {
             let draft = self.private_doc_on(&mut tx, actor, &current_page).await?;
             let high_water = self.draft_high_water_on(&mut tx, page).await?;

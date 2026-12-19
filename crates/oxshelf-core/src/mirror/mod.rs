@@ -5,6 +5,7 @@
 //! # Ok::<(), oxshelf_core::mirror::scan::ScanError>(())
 //! ```
 
+pub mod apply;
 pub mod front_matter;
 pub mod hierarchy;
 pub mod matching;
@@ -13,6 +14,7 @@ pub mod render;
 pub mod scan;
 pub mod slug;
 mod slug_ranges;
+pub(crate) mod store;
 
 fn purify(html: &str) -> crate::DomainResult<String> {
     crate::entities::purify_wiki(html)

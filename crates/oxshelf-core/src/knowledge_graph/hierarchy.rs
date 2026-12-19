@@ -52,8 +52,12 @@ impl Repository {
             )
             .await?;
         }
-        if self.page_parent_on(&mut tx, page).await? != parent {
+        let changed = self.page_parent_on(&mut tx, page).await? != parent;
+        if changed {
             self.require_subtree_reparent_on(&mut tx, actor, page).await?;
+        }
+        self.require_mirror_editable(&mut tx, source.key).await?;
+        if changed {
             self.reparent_page_on(&mut tx, page, parent).await?;
         }
         tx.commit().await?;
@@ -93,6 +97,7 @@ impl Repository {
         PermissionApplicator::new(self, actor)
             .require(db, &target, Permission::PageUpdate)
             .await?;
+        self.require_mirror_editable(db, target.key).await?;
         Ok(target)
     }
 

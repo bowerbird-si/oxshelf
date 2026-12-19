@@ -308,7 +308,7 @@ CREATE TABLE IF NOT EXISTS "__PREFIX__oxshelf_mirror_entries" (
     entity_id BIGINT NOT NULL,
     source_path TEXT NOT NULL,
     source_url TEXT,
-    source_hash VARCHAR(64) COLLATE "C" NOT NULL CHECK (source_hash ~ '^[0-9A-Fa-f]{64}$'),
+    source_hash VARCHAR(64) COLLATE "C" CHECK (source_hash IS NULL OR (length(source_hash) = 64 AND source_hash !~ '[^0-9a-f]')),
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (mirror_id, identity_hash),

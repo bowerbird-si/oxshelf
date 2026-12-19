@@ -369,6 +369,14 @@ impl<'a> ZipImportRunner<'a> {
         if !missing.is_empty() {
             return Err(DomainError::ImportPermissions(missing));
         }
+        if let Some(row) = &parent {
+            let book = if row.key.kind == Book {
+                row.key.id
+            } else {
+                row.book_id.ok_or(DomainError::NotFound)?
+            };
+            self.repo.require_mirror_destination(db, book, row.key).await?;
+        }
         Ok(parent)
     }
 

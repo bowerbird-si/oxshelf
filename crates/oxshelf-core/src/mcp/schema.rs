@@ -519,7 +519,7 @@ const MARKDOWN_MIRRORS_DDL: &[&str] = &[
         entity_id BIGINT UNSIGNED NOT NULL,
         source_path TEXT NOT NULL,
         source_url TEXT NULL,
-        source_hash VARCHAR(64) NOT NULL CHECK (source_hash REGEXP '^[0-9A-Fa-f]{64}$'),
+        source_hash VARCHAR(64) COLLATE utf8mb4_bin NULL CHECK (source_hash IS NULL OR (CHAR_LENGTH(source_hash) = 64 AND source_hash NOT REGEXP '[^0-9a-f]')),
         created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
         updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
         PRIMARY KEY (mirror_id, identity_hash),

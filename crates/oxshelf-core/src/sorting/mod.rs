@@ -85,6 +85,7 @@ impl<'a> BookSorter<'a> {
                 .await?;
         }
         if let Some(rule_id) = auto_sort {
+            repo.require_mirror_editable(tx.conn(), key).await?;
             let rule = rules::rule_on(repo, tx.conn(), rule_id).await?;
             let containers = repo.table("entity_container_data");
             crate::db::query(AssertSqlSafe(format!(
@@ -224,6 +225,9 @@ impl<'a> BookSorter<'a> {
                     Err(error) => return Err(error),
                 }
             };
+            repo.require_mirror_editable(db, row.key).await?;
+            repo.require_mirror_destination(db, item.book, new_parent.key)
+                .await?;
             let destination_chapter = if row.key.kind == EntityType::Chapter {
                 Some(row.key.id)
             } else {
@@ -244,6 +248,7 @@ impl<'a> BookSorter<'a> {
     }
 
     async fn priority(&self, db: &mut DbConn, row: &Entity, position: u32) -> DomainResult<()> {
+        self.0.require_mirror_editable(db, row.key).await?;
         let table = self.0.table("entities");
         crate::db::query(AssertSqlSafe(format!(
             "UPDATE {table} SET priority=? WHERE id=? AND type=?"

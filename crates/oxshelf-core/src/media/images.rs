@@ -533,6 +533,7 @@ impl<'a> ImageService<'a> {
             }
             actor.require(Permission::ImageCreateAll)?;
             self.check_page_on(&mut tx, &actor, page, true).await?;
+            self.repo.require_mirror_editable(&mut tx, EntityKey::new(page, EntityType::Page)).await?;
             self.create_files(&mut tx, &path, processed, &mut created).await?;
             let table = self.repo.table("images");
             let inserted = crate::db::query(AssertSqlSafe(format!(
@@ -839,6 +840,11 @@ impl<'a> ImageService<'a> {
         if !self.can_update(&actor, &row) {
             return Err(DomainError::Forbidden);
         }
+        for page_id in manager_page_id.into_iter().chain(row.uploaded_to) {
+            self.repo
+                .require_mirror_editable(&mut tx, EntityKey::new(page_id, EntityType::Page))
+                .await?;
+        }
         let mut backups = Vec::new();
         let result = async {
             if let Some((filename, data)) = file {
@@ -940,6 +946,11 @@ impl<'a> ImageService<'a> {
         let row = self.visible_on(&mut tx, &actor, id).await?;
         if !self.can_update(&actor, &row) {
             return Err(DomainError::Forbidden);
+        }
+        if let Some(page_id) = row.uploaded_to {
+            self.repo
+                .require_mirror_editable(&mut tx, EntityKey::new(page_id, EntityType::Page))
+                .await?;
         }
         if !matches!(self.path_owner_on(&mut tx, &row.path).await?, PathOwner::Unique(owner) if owner.id == id)
         {
@@ -1071,6 +1082,11 @@ impl<'a> ImageService<'a> {
         let row = self.visible_on(&mut tx, &actor, id).await?;
         if !self.can_delete(&actor, &row) {
             return Err(DomainError::Forbidden);
+        }
+        for page_id in manager_page_id.into_iter().chain(row.uploaded_to) {
+            self.repo
+                .require_mirror_editable(&mut tx, EntityKey::new(page_id, EntityType::Page))
+                .await?;
         }
         let owned = matches!(self.path_owner_on(&mut *tx, &row.path).await?, PathOwner::Unique(owner) if owner.id == id);
         let table = self.repo.table("images");

@@ -647,6 +647,43 @@ pub enum Warning {
     DroppedQuery(LinkIssue),
 }
 
+#[derive(Debug, Serialize)]
+pub(crate) struct PreviewEntry {
+    id: String,
+    kind: Kind,
+    source_path: String,
+    action: &'static str,
+}
+
+impl Plan {
+    pub(crate) fn describe_preview(&mut self) {
+        self.report
+            .changes
+            .extend(self.entries.iter().filter_map(|entry| {
+                let action = match entry.action {
+                    Action::Create => "create",
+                    Action::Update(_) => "update",
+                    Action::Move(_) => "move",
+                    Action::Unchanged => return None,
+                };
+                Some(PreviewEntry {
+                    id: entry.entity.to_string(),
+                    kind: entry.record.kind,
+                    source_path: entry.record.source_path.clone(),
+                    action,
+                })
+            }));
+        self.report
+            .changes
+            .extend(self.removals.iter().map(|removal| PreviewEntry {
+                id: removal.id.to_string(),
+                kind: removal.kind,
+                source_path: removal.source_path.clone(),
+                action: "remove",
+            }));
+    }
+}
+
 /// Stable text and JSON summary of the planned run.
 ///
 /// ~~~
@@ -656,6 +693,8 @@ pub enum Warning {
 /// ~~~
 #[derive(Debug, Default, Serialize)]
 pub struct Report {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) changes: Vec<PreviewEntry>,
     /// Page actions.
     ///
     /// ~~~
@@ -729,6 +768,13 @@ impl fmt::Display for Report {
                 out,
                 "{label}: {} created, {} updated, {} moved, {} removed, {} unchanged",
                 counts.created, counts.updated, counts.moved, counts.removed, counts.unchanged
+            )?;
+        }
+        for entry in &self.changes {
+            writeln!(
+                out,
+                "  {} {:?} {:?} ({})",
+                entry.action, entry.kind, entry.source_path, entry.id
             )?;
         }
         writeln!(

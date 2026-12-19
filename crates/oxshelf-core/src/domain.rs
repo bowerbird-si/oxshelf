@@ -35,6 +35,19 @@ pub enum DomainError {
     /// Invalid input or an action blocked by a domain invariant.
     #[error("{0}")]
     Invalid(&'static str),
+    /// The folder mirror owns the requested content.
+    ///
+    /// ```
+    /// let error = oxshelf_core::DomainError::MirroredReadOnly { source_path: "guide.md".into() };
+    /// assert!(error.to_string().contains("read-only"));
+    /// ```
+    #[error(
+        "This page is mirrored from `{source_path}` and is read-only. Change the file and run the mirror again."
+    )]
+    MirroredReadOnly {
+        /// Path relative to the mirrored folder.
+        source_path: String,
+    },
     /// A page changed after the caller last read it.
     #[error("page revision conflict: expected {expected}, found {actual}")]
     RevisionConflict {

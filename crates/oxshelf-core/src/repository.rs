@@ -53,6 +53,7 @@ crate::db::row_projection!(UserProfileInfo {
 #[derive(Clone)]
 pub struct Repository {
     pub(crate) pool: DbPool,
+    pub(crate) mirror_write: bool,
     pub(crate) activity_dispatcher: Option<std::sync::Arc<dyn crate::activity::ActivityDispatcher>>,
     pub(crate) activity_listeners: std::sync::Arc<Vec<std::sync::Arc<dyn crate::activity::ActivityListener>>>,
     pub(crate) domain_hooks: std::sync::Arc<Vec<std::sync::Arc<dyn crate::hooks::DomainHook>>>,
@@ -147,6 +148,7 @@ impl Repository {
     pub fn new(pool: impl Into<DbPool>, prefix: TablePrefix) -> Self {
         Self {
             pool: pool.into(),
+            mirror_write: false,
             prefix,
             activity_dispatcher: None,
             activity_listeners: Default::default(),

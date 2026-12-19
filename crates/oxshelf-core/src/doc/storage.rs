@@ -857,6 +857,7 @@ impl Repository {
         generation: u64,
     ) -> DomainResult<(UserContext, Page, Option<PrivateDoc>)> {
         let (actor, page) = self.block_editor_on(db, actor, id).await?;
+        self.require_mirror_editable(db, page.entity.key).await?;
         let private = self.private_doc_on(db, &actor, &page).await?;
         let latest_version = if private.is_some() && !page.draft {
             self.latest_version_on(db, id).await?
@@ -1870,6 +1871,7 @@ impl Repository {
 
         let mut tx = self.begin_domain().await?;
         let (actor, mut page) = self.block_editor_on(&mut tx, actor, page_id).await?;
+        self.require_mirror_editable(&mut tx, page.entity.key).await?;
         let private = self.private_doc_on(&mut tx, &actor, &page).await?;
         let latest_version = if private.is_some() && !page.draft {
             self.latest_version_on(&mut tx, page_id).await?
@@ -2000,6 +2002,7 @@ impl Repository {
     ) -> DomainResult<bool> {
         let mut tx = self.begin_domain().await?;
         let (actor, page) = self.block_editor_on(&mut tx, actor, page_id).await?;
+        self.require_mirror_editable(&mut tx, page.entity.key).await?;
         let private = self.private_doc_on(&mut tx, &actor, &page).await?;
         let high_water = self.draft_high_water_on(&mut tx, page_id).await?;
         let actor_high_water = self
@@ -2049,6 +2052,7 @@ impl Repository {
     ) -> DomainResult<u64> {
         let mut tx = self.begin_domain().await?;
         let (actor, page) = self.block_editor_on(&mut tx, actor, page_id).await?;
+        self.require_mirror_editable(&mut tx, page.entity.key).await?;
         let private = self.private_doc_on(&mut tx, &actor, &page).await?;
         let latest_version = if private.is_some() && !page.draft {
             self.latest_version_on(&mut tx, page_id).await?
@@ -2137,6 +2141,7 @@ impl Repository {
 
         let mut tx = self.begin_domain().await?;
         let (actor, mut page) = self.block_editor_on(&mut tx, actor, page_id).await?;
+        self.require_mirror_editable(&mut tx, page.entity.key).await?;
         let private = self.private_doc_on(&mut tx, &actor, &page).await?;
         let latest_version = if private.is_some() && !page.draft {
             self.latest_version_on(&mut tx, page_id).await?

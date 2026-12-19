@@ -285,6 +285,19 @@ impl Repository {
     ) -> DomainResult<()> {
         let mut tx = self.begin_domain().await?;
         self.authorize_page_extension(&mut tx, actor, page).await?;
+        self.write_page_status_on(&mut tx, actor, page, status).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn write_page_status_on(
+        &self,
+        db: &mut DbConn,
+        actor: &UserContext,
+        page: u64,
+        status: Option<WorkflowStatus>,
+    ) -> DomainResult<()> {
+        self.ensure_page_extension(db, page).await?;
         let table = self.table("oxshelf_page_extensions");
         query(AssertSqlSafe(format!(
             "UPDATE {table} SET workflow_status=?,updated_at=CURRENT_TIMESTAMP,status_updated_at=CURRENT_TIMESTAMP,status_updated_by=? WHERE page_id=?"
@@ -292,9 +305,8 @@ impl Repository {
         .bind(status.map(WorkflowStatus::as_str))
         .bind(actor.id())
         .bind(page)
-        .execute(&mut *tx)
+        .execute(db)
         .await?;
-        tx.commit().await?;
         Ok(())
     }
 
@@ -317,6 +329,18 @@ impl Repository {
         }
         let mut tx = self.begin_domain().await?;
         self.authorize_page_extension(&mut tx, actor, page).await?;
+        self.write_page_frontmatter_on(&mut tx, page, frontmatter).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn write_page_frontmatter_on(
+        &self,
+        db: &mut DbConn,
+        page: u64,
+        frontmatter: Option<&Value>,
+    ) -> DomainResult<()> {
+        self.ensure_page_extension(db, page).await?;
         let table = self.table("oxshelf_page_extensions");
         query(AssertSqlSafe(format!(
             "UPDATE {table} SET frontmatter=?,updated_at=? WHERE page_id=?"
@@ -324,9 +348,8 @@ impl Repository {
         .bind(frontmatter.map(Json))
         .bind(OffsetDateTime::now_utc())
         .bind(page)
-        .execute(&mut *tx)
+        .execute(db)
         .await?;
-        tx.commit().await?;
         Ok(())
     }
 
@@ -437,8 +460,7 @@ impl Repository {
         access.require(db, &entity, Permission::View).await?;
         access.require(db, &entity, Permission::Update).await?;
         self.require_graph_page_on(db, actor, page).await?;
-        self.ensure_page_extension(db, page).await?;
-        Ok(())
+        self.require_mirror_editable(db, entity.key).await
     }
 
     pub(crate) async fn ensure_page_extension(&self, db: &mut DbConn, page: u64) -> sqlx::Result<()> {
@@ -452,7 +474,7 @@ impl Repository {
         Ok(())
     }
 
-    pub(super) async fn page_extension_on(
+    pub(crate) async fn page_extension_on(
         &self,
         db: &mut DbConn,
         page: u64,

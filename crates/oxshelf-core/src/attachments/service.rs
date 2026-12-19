@@ -412,6 +412,10 @@ impl<'a> AttachmentService<'a> {
                 .await
                 .map_err(WriteOutcome::pre)?;
         }
+        self.repo
+            .require_mirror_editable(&mut tx, EntityKey::new(page, EntityType::Page))
+            .await
+            .map_err(WriteOutcome::pre)?;
         let result = crate::db::query(AssertSqlSafe(format!(
             "INSERT INTO {table} (name,path,extension,external,uploaded_to,created_by,updated_by,\"order\",created_at,updated_at)
              VALUES (?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
@@ -440,6 +444,9 @@ impl<'a> AttachmentService<'a> {
         if !self.can_update(actor, &row) {
             return Err(DomainError::Forbidden);
         }
+        self.repo
+            .require_mirror_editable(&mut tx, EntityKey::new(row.uploaded_to, EntityType::Page))
+            .await?;
         let (name, ext, path) = self.store(input).await?;
         let replacement = async {
             self.update_row(&mut tx, &row, actor, &name, Some((&path, &ext, false)))
@@ -524,6 +531,9 @@ impl<'a> AttachmentService<'a> {
         if !self.can_update(actor, &row) {
             return Err(DomainError::Forbidden);
         }
+        self.repo
+            .require_mirror_editable(&mut tx, EntityKey::new(row.uploaded_to, EntityType::Page))
+            .await?;
         self.update_row(
             &mut tx,
             &row,
@@ -584,7 +594,7 @@ impl<'a> AttachmentService<'a> {
             .await?;
         let actor = &self.member_on(&mut tx, actor).await?;
         self.page_on(&mut tx, actor, page, true).await?;
-        for (position, id) in order.iter().copied().enumerate() {
+        for &id in order {
             let row = self.row(&mut tx, id, true).await?;
             let actor = &self.member_on(&mut tx, actor).await?;
             if row.uploaded_to != page {
@@ -593,6 +603,11 @@ impl<'a> AttachmentService<'a> {
             if !self.can_update(actor, &row) {
                 return Err(DomainError::Forbidden);
             }
+        }
+        self.repo
+            .require_mirror_editable(&mut tx, EntityKey::new(page, EntityType::Page))
+            .await?;
+        for (position, id) in order.iter().copied().enumerate() {
             crate::db::query(AssertSqlSafe(format!(
                 "UPDATE {table} SET \"order\"=? WHERE id=?"
             )))
@@ -643,6 +658,9 @@ impl<'a> AttachmentService<'a> {
         if !self.can_delete(actor, &row) {
             return Err(DomainError::Forbidden);
         }
+        self.repo
+            .require_mirror_editable(&mut tx, EntityKey::new(row.uploaded_to, EntityType::Page))
+            .await?;
         let table = self.repo.table("attachments");
         crate::db::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
             .bind(id)
@@ -672,6 +690,9 @@ impl<'a> AttachmentService<'a> {
         if !self.can_delete(actor, &row) {
             return Err(DomainError::Forbidden);
         }
+        self.repo
+            .require_mirror_editable(&mut tx, EntityKey::new(row.uploaded_to, EntityType::Page))
+            .await?;
         let table = self.repo.table("attachments");
         crate::db::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
             .bind(id)
@@ -766,6 +787,12 @@ impl<'a> AttachmentService<'a> {
         if page != row.uploaded_to {
             self.api_page_on(&mut tx, actor, page, true).await?;
         }
+        self.repo
+            .require_mirror_editable(&mut tx, EntityKey::new(row.uploaded_to, EntityType::Page))
+            .await?;
+        self.repo
+            .require_mirror_editable(&mut tx, EntityKey::new(page, EntityType::Page))
+            .await?;
         let stored = match upload.filter(|_| link.is_none()) {
             Some(upload) => Some(self.store(upload).await?),
             None => None,

@@ -27,7 +27,7 @@ pub(crate) struct MirrorEntry {
     pub(crate) entity: EntityKey,
     pub(crate) source_path: String,
     pub(crate) source_url: Option<String>,
-    pub(crate) source_hash: String,
+    pub(crate) source_hash: Option<String>,
 }
 
 impl FromDbRow for MirrorEntry {
@@ -131,7 +131,7 @@ pub(crate) async fn insert_entry(
     .bind(entry.entity.id)
     .bind(entry.source_path.as_str())
     .bind(entry.source_url.as_deref())
-    .bind(entry.source_hash.as_str())
+    .bind(entry.source_hash.as_deref())
     .execute(db)
     .await?;
     Ok(())
@@ -156,7 +156,7 @@ pub(crate) async fn update_entry(
     .bind(entry.entity.id)
     .bind(entry.source_path.as_str())
     .bind(entry.source_url.as_deref())
-    .bind(entry.source_hash.as_str())
+    .bind(entry.source_hash.as_deref())
     .bind(entry.mirror_id)
     .bind(former_identity_hash)
     .execute(db)
@@ -198,6 +198,82 @@ pub(crate) async fn mirrored_source_path(
     .await
 }
 
+impl crate::repository::Repository {
+    pub(crate) async fn require_mirror_editable(
+        &self,
+        db: &mut DbConn,
+        key: EntityKey,
+    ) -> crate::DomainResult<()> {
+        if self.mirror_write {
+            return Ok(());
+        }
+        let source_path = match key.kind {
+            EntityType::Page | EntityType::Chapter => mirrored_source_path(db, &self.prefix, key).await?,
+            EntityType::Book => load_mirror(db, &self.prefix, key.id).await?.map(|_| ".".into()),
+            EntityType::Shelf => None,
+        };
+        match source_path {
+            Some(source_path) => Err(crate::DomainError::MirroredReadOnly { source_path }),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) async fn require_mirror_destination(
+        &self,
+        db: &mut DbConn,
+        book: u64,
+        parent: EntityKey,
+    ) -> crate::DomainResult<()> {
+        self.require_mirror_editable(db, parent).await?;
+        if parent.kind != EntityType::Book {
+            self.require_mirror_editable(db, EntityKey::new(book, EntityType::Book))
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+impl crate::repository::Repository {
+    /// Returns source information for a visible mirror item or claimed book.
+    ///
+    /// The book uses a relative root path of `.`.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext, key: oxshelf_core::models::EntityKey) -> oxshelf_core::DomainResult<()> {
+    /// if let Some((path, _)) = repo.visible_mirror_source(actor, key).await? {
+    ///     println!("Mirrored from {path}");
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn visible_mirror_source(
+        &self,
+        actor: &crate::auth::UserContext,
+        key: EntityKey,
+    ) -> crate::DomainResult<Option<(String, Option<String>)>> {
+        if self.visible_graph_entity(actor, key).await?.is_none() {
+            return Ok(None);
+        }
+        let mut db = self.pool.acquire().await?;
+        match key.kind {
+            EntityType::Page | EntityType::Chapter => {
+                let table = self.table("oxshelf_mirror_entries");
+                Ok(query_as(AssertSqlSafe(format!(
+                    "SELECT source_path,source_url FROM {table} WHERE entity_type=? AND entity_id=?"
+                )))
+                .bind(key.kind.as_str())
+                .bind(key.id)
+                .fetch_optional(&mut db)
+                .await?)
+            }
+            EntityType::Book => Ok(load_mirror(&mut db, &self.prefix, key.id)
+                .await?
+                .map(|_| (".".into(), None))),
+            EntityType::Shelf => Ok(None),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,7 +286,7 @@ mod tests {
 
     mod multi_engine {
         use crate as oxshelf_core;
-        include!("../tests/common/multi_engine.rs");
+        include!("../../tests/common/multi_engine.rs");
     }
 
     type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -269,7 +345,7 @@ mod tests {
             entity: EntityKey::new(1, EntityType::Page),
             source_path: "guide.md".into(),
             source_url: None,
-            source_hash: "f".repeat(64),
+            source_hash: Some("f".repeat(64)),
         };
         entry.identity_hash = identity_hash(&entry.identity);
         assert_eq!(entry.identity.len(), 1_000);
@@ -306,7 +382,7 @@ mod tests {
         entry.entity = EntityKey::new(3, EntityType::Chapter);
         entry.source_path = "new-guide.md".into();
         entry.source_url = Some("https://example.test/new-guide.md".into());
-        entry.source_hash = "0".repeat(64);
+        entry.source_hash = None;
         update_entry(&mut tx, prefix, &former.identity_hash, &entry).await?;
         assert_eq!(load_entries(&mut tx, prefix, mirror_id).await?, [entry.clone()]);
         assert!(

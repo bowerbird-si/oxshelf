@@ -148,6 +148,12 @@ impl DomainTransaction<'_> {
         tags: &[crate::collaboration::Tag],
     ) -> DomainResult<()> {
         self.repo.lock_entity(&mut self.tx, key).await?;
+        if matches!(
+            key.kind,
+            crate::models::EntityType::Page | crate::models::EntityType::Chapter
+        ) {
+            self.repo.require_mirror_editable(&mut self.tx, key).await?;
+        }
         crate::collaboration::write_tags(self.repo, &mut self.tx, key, tags).await?;
         self.notify_tags_saved(key).await
     }

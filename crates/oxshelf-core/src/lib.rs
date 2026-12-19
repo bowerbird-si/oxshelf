@@ -44,9 +44,4 @@ pub mod users;
 pub mod webhooks;
 
 mod domain;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "The mirror engine is wired separately.")
-)]
-pub(crate) mod mirror_store;
 pub use domain::{DomainError, DomainResult};

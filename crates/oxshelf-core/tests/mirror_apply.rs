@@ -1,0 +1,502 @@
+//! Exercises the folder mirror against isolated database namespaces.
+
+#[path = "common/multi_engine.rs"]
+mod multi_engine;
+
+use futures_util::FutureExt;
+use oxshelf_core::{
+    DomainError,
+    attachments::AttachmentService,
+    collaboration::{CommentRepo, Favourites, TagRepo, WatchLevel, Watches},
+    config::OxShelfConfig,
+    db::{DbKind, DbPool, Sql},
+    entities::{ContainerInput, CopyInput},
+    media::{ImageService, MediaStorage, PageImageKind},
+    mirror::apply::{Options, detach, run},
+    models::{EntityKey, EntityType},
+    permissions::{EntityPermissionRule, PermissionsUpdater},
+    references::ReferenceUpdater,
+    repository::Repository,
+    revisions::PageInput,
+    schema,
+    sorting::{BookSorter, SortItem},
+    trash::TrashCan,
+};
+use std::{
+    fs,
+    panic::{AssertUnwindSafe, resume_unwind},
+    path::Path,
+};
+
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+async fn exercise(kind: DbKind) -> Result {
+    let ns = multi_engine::Namespace::create_with_prefix(kind).await?;
+    let pool = DbPool::connect(ns.kind, ns.url.as_str(), 2).await?;
+    let result = AssertUnwindSafe(async {
+        let prefix = ns.prefix("mirror_apply_")?;
+        schema::migrate_db(&pool, &prefix).await?;
+        let repo = Repository::new(pool.clone(), prefix.clone());
+        let actor = repo.user_context(1).await?;
+        let book = repo
+            .create_book(
+                &actor,
+                &ContainerInput {
+                    name: "Field guide",
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let folder = tempfile::tempdir()?;
+        std::fs::write(
+            folder.path().join("guide.md"),
+            "# Guide\n\n[Second](second.md#details)",
+        )?;
+        std::fs::write(
+            folder.path().join("second.md"),
+            "# Second\n\n## Details\n\nHello.",
+        )?;
+        let options = Options::default();
+        let slug = &book.entity.slug;
+        let dry = run(
+            &repo,
+            &actor,
+            slug,
+            folder.path(),
+            &Options {
+                dry_run: true,
+                ..options.clone()
+            },
+        )
+        .await?;
+        assert_eq!(dry.pages.created, 2);
+        assert!(repo.resolve_link(&actor, 1).await?.is_none());
+        let first = run(&repo, &actor, slug, folder.path(), &options).await?;
+        assert_eq!(first.pages.created, 2);
+        let pages = repo.list_visible_entities(&actor, EntityType::Page).await?;
+        let guide = pages
+            .iter()
+            .find(|row| row.name == "Guide")
+            .ok_or("guide missing")?;
+        let second = pages
+            .iter()
+            .find(|row| row.name == "Second")
+            .ok_or("second missing")?;
+        let old = repo.page(guide.key.id).await?.ok_or("guide missing")?;
+        assert!(old.html.contains(&format!("/link/{}#details", second.key.id)));
+        assert_eq!(old.revision_count, 1);
+        let repeat = run(&repo, &actor, slug, folder.path(), &options).await?;
+        assert_eq!(repeat.pages.unchanged, 2);
+        let same = repo.page(guide.key.id).await?.ok_or("guide missing")?;
+        assert_eq!(same.entity.updated_at, old.entity.updated_at);
+        assert_eq!(same.revision_count, old.revision_count);
+        let edit = PageInput {
+            name: Some("Changed"),
+            ..Default::default()
+        };
+        assert!(matches!(
+            repo.update_page(&actor, guide.key.id, &edit).await,
+            Err(DomainError::MirroredReadOnly { .. })
+        ));
+        assert!(matches!(
+            repo.create_page(&actor, book.entity.key.id, None, &edit).await,
+            Err(DomainError::MirroredReadOnly { .. })
+        ));
+        detach(&repo, &actor, slug).await?;
+        repo.update_page(&actor, guide.key.id, &edit).await?;
+        let key = EntityKey::new(guide.key.id, EntityType::Page);
+        assert_eq!(repo.entity(key).await?.ok_or("guide missing")?.name, "Changed");
+        fixture_round_trip(&repo, &actor, &pool, &prefix).await
+    })
+    .catch_unwind()
+    .await;
+    multi_engine::close(&pool).await;
+    let cleanup = ns.clean().await;
+    result.unwrap_or_else(|panic| resume_unwind(panic))?;
+    cleanup
+}
+
+#[tokio::test]
+async fn sqlite() -> Result {
+    exercise(DbKind::Sqlite).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_POSTGRES_URL"]
+async fn postgres() -> Result {
+    exercise(DbKind::Postgres).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_MARIADB_URL"]
+async fn mariadb() -> Result {
+    exercise(DbKind::MariaDb).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_MYSQL_URL"]
+async fn mysql() -> Result {
+    exercise(DbKind::MySql).await
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let destination = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            fs::create_dir(&destination)?;
+            copy_tree(&entry.path(), &destination)?;
+        } else {
+            fs::copy(entry.path(), destination)?;
+        }
+    }
+    Ok(())
+}
+
+async fn fixture_round_trip(
+    repo: &Repository,
+    actor: &oxshelf_core::auth::UserContext,
+    pool: &DbPool,
+    prefix: &schema::TablePrefix,
+) -> Result {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mirror/basic");
+    let temp = tempfile::tempdir()?;
+    let folder = temp.path();
+    copy_tree(&source, folder)?;
+    let book = repo
+        .create_book(
+            actor,
+            &ContainerInput {
+                name: "Manual",
+                ..Default::default()
+            },
+        )
+        .await?;
+    let slug = &book.entity.slug;
+    let options = Options::default();
+    let snapshot = || async {
+        let mut db = pool.acquire().await?;
+        let mut counts = Vec::new();
+        for name in [
+            "entities",
+            "entity_page_data",
+            "entity_container_data",
+            "oxshelf_page_extensions",
+            "oxshelf_page_ancestors",
+            "page_revisions",
+            "activities",
+            "tags",
+            "deletions",
+            "oxshelf_mirrors",
+            "oxshelf_mirror_entries",
+        ] {
+            let table = prefix.quoted_table(pool.kind(), name);
+            let row = db
+                .fetch_optional(Sql::new(sqlx::AssertSqlSafe(format!(
+                    "SELECT COUNT(*) FROM {table}"
+                ))))
+                .await?
+                .ok_or(sqlx::Error::RowNotFound)?;
+            let count: i64 = row.try_get(0)?;
+            counts.push(count);
+        }
+        let entities = prefix.quoted_table(pool.kind(), "entities");
+        let mirrors = prefix.quoted_table(pool.kind(), "oxshelf_mirror_entries");
+        let mut timestamps: Vec<Option<time::OffsetDateTime>> = Vec::new();
+        for query in [
+            format!("SELECT updated_at FROM {entities} ORDER BY type,id"),
+            format!("SELECT updated_at FROM {mirrors} ORDER BY mirror_id,identity_hash"),
+        ] {
+            for row in db.fetch_all(Sql::new(sqlx::AssertSqlSafe(query))).await? {
+                timestamps.push(row.try_get(0)?);
+            }
+        }
+        Ok::<_, sqlx::Error>((counts, timestamps))
+    };
+    let empty = snapshot().await?;
+    let dry = run(
+        repo,
+        actor,
+        slug,
+        folder,
+        &Options {
+            dry_run: true,
+            ..options.clone()
+        },
+    )
+    .await?;
+    assert_eq!(dry.chapters.created, 2);
+    assert_eq!(snapshot().await?, empty);
+    fs::write(folder.join("broken.md"), "---\nid: []\n---\n# Broken")?;
+    assert!(run(repo, actor, slug, folder, &options).await.is_err());
+    assert_eq!(snapshot().await?, empty);
+    fs::remove_file(folder.join("broken.md"))?;
+    let first = run(repo, actor, slug, folder, &options).await?;
+    assert_eq!(first.chapters.created, 2);
+    assert_eq!(first.pages.created, 14);
+    let getter = |kind, name: &'static str| async move {
+        repo.list_visible_entities(actor, kind)
+            .await?
+            .into_iter()
+            .find(|row| row.book_id == Some(book.entity.key.id) && row.name == name)
+            .ok_or(DomainError::NotFound)
+    };
+    let chapter = getter(EntityType::Chapter, "Getting Started").await?;
+    let folder_page = getter(EntityType::Page, "setup").await?;
+    let setup = getter(EntityType::Page, "Two Steps").await?;
+    assert_eq!(folder_page.chapter_id, Some(chapter.key.id));
+    assert_eq!(
+        repo.page_extension(setup.key.id)
+            .await?
+            .and_then(|row| row.parent_page_id),
+        Some(folder_page.key.id)
+    );
+
+    let book_id = book.entity.key.id;
+    let chapter_id = chapter.key.id;
+    let page = setup.key.id;
+    let edit = PageInput {
+        name: Some("Other heading"),
+        ..Default::default()
+    };
+    let input = ContainerInput {
+        name: "Other name",
+        ..Default::default()
+    };
+    let ordinary = repo.create_book(actor, &input).await?;
+    let ordinary_page = repo
+        .create_page(actor, ordinary.entity.key.id, None, &edit)
+        .await?;
+    let config =
+        OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("APP_URL", "https://wiki.example.test")])?;
+    let references = ReferenceUpdater::from_config(&config);
+    let storage_root = tempfile::tempdir()?;
+    let storage = MediaStorage::new(&config, storage_root.path())?;
+    let revision = repo.list_revisions(actor, page).await?[0].id;
+    let trash = TrashCan::new(repo);
+    macro_rules! read_only {
+        ($request:expr) => {
+            let error = $request.await.err();
+            assert!(
+                matches!(error, Some(DomainError::MirroredReadOnly { .. })),
+                "{} produced {error:?}",
+                stringify!($request)
+            );
+        };
+    }
+    let guest = repo.public_user().await?;
+    assert!(matches!(
+        repo.update_page(&guest, page, &edit).await,
+        Err(DomainError::Forbidden | DomainError::NotFound)
+    ));
+    read_only!(repo.update_page(actor, page, &edit));
+    read_only!(repo.save_draft(actor, page, &edit));
+    read_only!(repo.publish_draft(actor, page, &edit));
+    read_only!(repo.destroy_user_draft(actor, page));
+    read_only!(repo.set_page_parent(actor, page, None));
+    read_only!(repo.set_page_status(actor, page, None));
+    read_only!(repo.set_page_frontmatter(actor, page, None));
+    read_only!(repo.restore_revision(actor, page, revision));
+    read_only!(repo.delete_revision(actor, page, revision));
+    read_only!(TagRepo::new(repo).replace(actor, setup.key, &[]));
+    read_only!(AttachmentService::new(repo, &storage).link(
+        actor,
+        page,
+        "Guide",
+        "https://example.test/guide"
+    ));
+    let attachments = AttachmentService::new(repo, &storage);
+    let ordinary_id = ordinary_page.entity.key.id;
+    let attachment = attachments
+        .link(actor, ordinary_id, "Guide", "https://example.test/guide")
+        .await?;
+    read_only!(attachments.api_update(actor, attachment.id, Some(page), None, None, None));
+
+    let image_bytes = fs::read(folder.join("assets/diagram.png"))?;
+    let images = ImageService::new(repo, &storage);
+    read_only!(images.create(
+        actor,
+        PageImageKind::Gallery,
+        page,
+        "diagram.png",
+        image_bytes.clone()
+    ));
+    let image = images
+        .create(
+            actor,
+            PageImageKind::Gallery,
+            ordinary_id,
+            "diagram.png",
+            image_bytes,
+        )
+        .await?;
+    read_only!(images.update_for_page(actor, page, image.id, "Changed image"));
+    read_only!(images.delete_for_page(actor, page, image.id));
+
+    // Model media carried over from a legacy system. The ordinary entry points
+    // must protect the owner even when called without a page-manager context.
+    let mut db = pool.acquire().await?;
+    for (name, id) in [("attachments", attachment.id), ("images", image.id)] {
+        let table = prefix.quoted_table(pool.kind(), name);
+        db.execute(
+            Sql::new(sqlx::AssertSqlSafe(format!(
+                "UPDATE {table} SET uploaded_to=? WHERE id=?"
+            )))
+            .bind(i64::try_from(page)?)
+            .bind(i64::from(id)),
+        )
+        .await?;
+    }
+    drop(db);
+    read_only!(attachments.update(actor, attachment.id, "Changed attachment", None));
+    read_only!(attachments.api_update(actor, attachment.id, Some(ordinary_id), None, None, None));
+    read_only!(attachments.delete(actor, attachment.id));
+    read_only!(images.rename(actor, image.id, "Changed image"));
+    read_only!(images.delete(actor, image.id));
+    read_only!(repo.move_page(actor, page, ordinary.entity.key.id, None));
+    read_only!(repo.move_page(actor, ordinary_page.entity.key.id, book_id, Some(chapter_id)));
+    read_only!(repo.copy_entity(
+        actor,
+        ordinary_page.entity.key,
+        &CopyInput {
+            name: "Copy",
+            book_id: Some(book_id),
+            chapter_id: None
+        },
+        &references
+    ));
+    read_only!(repo.create_draft_page(actor, book_id, Some(chapter_id)));
+    read_only!(repo.create_chapter(actor, book_id, &input));
+    read_only!(repo.update_container(actor, chapter.key, &input));
+    read_only!(repo.move_entity(actor, chapter.key, ordinary.entity.key.id, None));
+    read_only!(trash.soft_destroy_chapter(actor, chapter_id));
+    read_only!(BookSorter::new(repo).update(actor, book_id, &[], Some(1)));
+    read_only!(BookSorter::new(repo).update(
+        actor,
+        book_id,
+        &[SortItem {
+            key: chapter.key,
+            book: book_id,
+            chapter: None,
+            position: 99
+        }],
+        None
+    ));
+    CommentRepo::new(repo)
+        .create(actor, page, "<p>A note.</p>", None, "")
+        .await?;
+    Favourites::new(repo).set(actor, setup.key, true).await?;
+    Watches::new(repo)
+        .set(actor, setup.key, WatchLevel::Updates)
+        .await?;
+    repo.update_container(
+        actor,
+        book.entity.key,
+        &ContainerInput {
+            name: &book.entity.name,
+            description_html: "<p>Read the guide.</p>",
+            ..Default::default()
+        },
+    )
+    .await?;
+    let deletion = trash.soft_destroy_book(actor, book_id).await?;
+    assert!(run(repo, actor, slug, folder, &options).await.is_err());
+    trash.restore_from_deletion(actor, deletion).await?;
+    let restricted = EntityPermissionRule {
+        role_id: 0,
+        view: false,
+        create: false,
+        update: false,
+        delete: false,
+    };
+    for key in [chapter.key, setup.key] {
+        PermissionsUpdater::new(repo)
+            .update_entity_permissions(actor, key, std::slice::from_ref(&restricted), None)
+            .await?;
+    }
+    let unchanged = snapshot().await?;
+    let report = run(repo, actor, slug, folder, &options).await?;
+    assert_eq!(report.chapters.unchanged, 2);
+    assert_eq!(report.pages.unchanged, first.pages.created);
+    assert_eq!(snapshot().await?, unchanged);
+
+    let setup_path = folder.join("guide/setup/2-setup.md");
+    let original = fs::read_to_string(&setup_path)?;
+    fs::write(&setup_path, original.replace("Start here.", "Start over here."))?;
+    assert_eq!(run(repo, actor, slug, folder, &options).await?.pages.updated, 1);
+    let renamed = folder.join("guide/setup/early.md");
+    fs::rename(&setup_path, &renamed)?;
+    run(repo, actor, slug, folder, &options).await?;
+    assert_eq!(getter(EntityType::Page, "Two Steps").await?.key, setup.key);
+    let before_id = fs::read_to_string(&renamed)?;
+    fs::write(&renamed, before_id.replacen("---", "---\nid: two-steps", 1))?;
+    run(repo, actor, slug, folder, &options).await?;
+    let moved = folder.join("guide/setup/late.md");
+    fs::rename(&renamed, &moved)?;
+    run(repo, actor, slug, folder, &options).await?;
+    fs::write(&moved, &before_id)?;
+    run(repo, actor, slug, folder, &options).await?;
+    let readme = folder.join("guide/setup/README.md");
+    fs::write(&readme, "# Setup notes\n\nRead the steps.")?;
+    run(repo, actor, slug, folder, &options).await?;
+    assert_eq!(
+        getter(EntityType::Page, "Setup notes").await?.key,
+        folder_page.key
+    );
+    fs::remove_file(readme)?;
+    run(repo, actor, slug, folder, &options).await?;
+    assert_eq!(getter(EntityType::Page, "setup").await?.key, folder_page.key);
+    fs::rename(folder.join("guide"), folder.join("start"))?;
+    run(repo, actor, slug, folder, &options).await?;
+    assert_eq!(
+        getter(EntityType::Chapter, "Getting Started").await?.key,
+        chapter.key
+    );
+    assert_eq!(getter(EntityType::Page, "Two Steps").await?.key, setup.key);
+    let mut db = pool.acquire().await?;
+    let table = prefix.quoted_table(pool.kind(), "entity_permissions");
+    for key in [chapter.key, setup.key] {
+        let row = db
+            .fetch_optional(
+                Sql::new(sqlx::AssertSqlSafe(format!(
+                    "SELECT COUNT(*) FROM {table} WHERE entity_id=? AND entity_type=? AND role_id=0"
+                )))
+                .bind(i64::try_from(key.id)?)
+                .bind(key.kind.as_str()),
+            )
+            .await?
+            .ok_or("permission count missing")?;
+        assert_eq!(row.try_get::<i64, _>(0)?, 1);
+    }
+    drop(db);
+    fs::remove_dir_all(folder.join("start"))?;
+    let before_removal = snapshot().await?;
+    let error = run(repo, actor, slug, folder, &options)
+        .await
+        .err()
+        .ok_or("restricted removal unexpectedly succeeded")?;
+    assert!(error.to_string().contains("start/setup/late.md"));
+    assert_eq!(snapshot().await?, before_removal);
+    let removed = run(
+        repo,
+        actor,
+        slug,
+        folder,
+        &Options {
+            allow_restricted_removal: true,
+            ..options
+        },
+    )
+    .await?;
+    assert_eq!(removed.chapters.removed, 1);
+    assert!(removed.pages.removed > 1);
+    assert!(repo.entity(setup.key).await?.is_none());
+    assert!(repo.entity(chapter.key).await?.is_none());
+    assert!(matches!(
+        TrashCan::new(repo)
+            .soft_destroy_page(actor, getter(EntityType::Page, "Field Manual").await?.key.id)
+            .await,
+        Err(DomainError::MirroredReadOnly { .. })
+    ));
+    Ok(())
+}

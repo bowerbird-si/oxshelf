@@ -139,35 +139,51 @@ impl<'a> TrashCan<'a> {
     ) -> DomainResult<u32> {
         let repo = self.0;
         let mut tx = repo.begin_domain().await?;
-        let root = repo.lock_entity(&mut tx, key).await?;
-        let actor = &repo.user_context_on(&mut tx, actor.id()).await?;
+        let (id, activity) = self.soft_destroy_on(&mut tx, actor, key, generation).await?;
+        repo.commit_with_activities(tx, [&activity]).await?;
+        Ok(id)
+    }
+
+    pub(crate) async fn soft_destroy_on(
+        &self,
+        db: &mut DbConn,
+        actor: &UserContext,
+        key: EntityKey,
+        generation: Option<u64>,
+    ) -> DomainResult<(u32, crate::activity::ActivityEvent)> {
+        let repo = self.0;
+        let root = repo.lock_entity(db, key).await?;
+        let actor = &repo.user_context_on(db, actor.id()).await?;
         if generation.is_some() && actor.is_guest() {
             return Err(DomainError::Forbidden);
         }
         let access = PermissionApplicator::new(repo, actor);
         if key.kind == EntityType::Page {
-            repo.require_draft_owner(&mut tx, actor, &root).await?;
-            repo.require_page_hierarchy_on(&mut tx, actor, key.id).await?;
+            repo.require_draft_owner(db, actor, &root).await?;
+            repo.require_page_hierarchy_on(db, actor, key.id).await?;
         }
-        access.require(&mut tx, &root, Permission::View).await?;
-        access.require(&mut tx, &root, Permission::Delete).await?;
+        access.require(db, &root, Permission::View).await?;
+        access.require(db, &root, Permission::Delete).await?;
         if let Some(generation) = generation {
-            repo.check_unpublished_doc_generation_on(&mut tx, actor, key.id, generation)
+            repo.check_unpublished_doc_generation_on(db, actor, key.id, generation)
                 .await?;
         }
-        let tree = self.tree(&mut tx, key).await?;
+        let tree = self.tree(db, key).await?;
         for row in tree
             .iter()
             .filter(|row| row.key.kind == EntityType::Page && row.key != key && row.deleted_at.is_none())
         {
             // Flat pages in a book/chapter cascade keep BookStack semantics.
-            if key.kind != EntityType::Page && repo.page_parent_on(&mut tx, row.key.id).await?.is_none() {
+            if key.kind != EntityType::Page && repo.page_parent_on(db, row.key.id).await?.is_none() {
                 continue;
             }
-            repo.require_graph_page_on(&mut tx, actor, row.key.id).await?;
-            access.require(&mut tx, row, Permission::Delete).await?;
+            repo.require_graph_page_on(db, actor, row.key.id).await?;
+            access.require(db, row, Permission::Delete).await?;
         }
-        self.guard_homepage(&mut tx, &tree).await?;
+        if matches!(key.kind, EntityType::Page | EntityType::Chapter) {
+            repo.require_mirror_editable(db, key).await?;
+        }
+        self.guard_homepage(db, &tree).await?;
         let entities = repo.table("entities");
         for entity in tree.iter().filter(|row| row.deleted_at.is_none()) {
             crate::db::query(AssertSqlSafe(format!(
@@ -175,25 +191,25 @@ impl<'a> TrashCan<'a> {
             )))
             .bind(entity.key.id)
             .bind(entity.key.kind.as_str())
-            .execute(&mut *tx)
+            .execute(&mut *db)
             .await?;
         }
         let deletions = repo.table("deletions");
         let id = crate::db::query(AssertSqlSafe(format!("INSERT INTO {deletions} (deletable_type,deletable_id,deleted_by,created_at,updated_at) VALUES (?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)")))
-            .bind(key.kind.as_str()).bind(key.id).bind(actor.id()).insert_id(&mut *tx).await?;
+            .bind(key.kind.as_str()).bind(key.id).bind(actor.id()).insert_id(&mut *db).await?;
         let event = match key.kind {
             EntityType::Page => "page_delete",
             EntityType::Chapter => "chapter_delete",
             EntityType::Book => "book_delete",
             EntityType::Shelf => "bookshelf_delete",
         };
-        let activity = repo.record_activity(&mut tx, actor.id(), event, key, "").await?;
+        let activity = repo.record_activity(db, actor.id(), event, key, "").await?;
         for entity in tree.iter().filter(|row| row.deleted_at.is_none()) {
-            repo.emit_entity_event(&mut tx, EntityEvent::SoftDeleted(entity.key))
+            repo.emit_entity_event(db, EntityEvent::SoftDeleted(entity.key))
                 .await?;
         }
-        repo.commit_with_activities(tx, [&activity]).await?;
-        u32::try_from(id).map_err(|_| DomainError::Invalid("deletion ID exceeds storage range"))
+        let id = u32::try_from(id).map_err(|_| DomainError::Invalid("deletion ID exceeds storage range"))?;
+        Ok((id, activity))
     }
 
     async fn guard_homepage(&self, db: &mut DbConn, rows: &[Entity]) -> DomainResult<()> {
@@ -758,7 +774,7 @@ impl<'a> TrashCan<'a> {
         let prefix = &self.0.prefix;
         let key = entity.key;
         if key.kind == EntityType::Book {
-            crate::mirror_store::delete_mirror(db, prefix, key.id).await?;
+            crate::mirror::store::delete_mirror(db, prefix, key.id).await?;
         }
         let activities = prefix.quoted_table(db.kind(), "activities");
         crate::db::query(AssertSqlSafe(format!(
