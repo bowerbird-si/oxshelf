@@ -656,12 +656,15 @@ async fn stage_chapter(
                 )
                 .await?;
             activities.extend(edits);
-        } else if priority.is_some() {
+        } else if entry.action != Action::Unchanged {
+            // Changes to the source association also require chapter update permission.
             let row = repo.lock_entity(db, key).await?;
             let access = PermissionApplicator::new(repo, actor);
             access.require(db, &row, Permission::View).await?;
             access.require(db, &row, Permission::Update).await?;
-            repo.move_row(db, actor, &row, book, None, priority).await?;
+            if priority.is_some() {
+                repo.move_row(db, actor, &row, book, None, priority).await?;
+            }
         }
         Ok(id)
     } else {

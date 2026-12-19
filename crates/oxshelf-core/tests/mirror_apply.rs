@@ -623,3 +623,82 @@ async fn fixture_round_trip(
     ));
     Ok(())
 }
+
+#[tokio::test]
+async fn chapter_source_rename_requires_update_permission() -> Result {
+    use oxshelf_core::{permissions::Permission, roles::RoleInput, users::UserInput};
+
+    let pool = DbPool::connect(DbKind::Sqlite, "sqlite::memory:", 1).await?;
+    let prefix = Default::default();
+    schema::migrate_db(&pool, &prefix).await?;
+    let repo = Repository::new(pool, prefix);
+    let admin = repo.user_context(1).await?;
+    let book = repo
+        .create_book(
+            &admin,
+            &ContainerInput {
+                name: "Field guide",
+                ..Default::default()
+            },
+        )
+        .await?;
+    let role = repo
+        .create_role(
+            &admin,
+            &RoleInput {
+                name: "Page editor",
+                permissions: &[
+                    Permission::BookViewAll,
+                    Permission::ChapterViewAll,
+                    Permission::PageViewAll,
+                    Permission::PageUpdateAll,
+                ],
+                ..Default::default()
+            },
+        )
+        .await?;
+    let user = repo
+        .create_user(
+            &admin,
+            &UserInput {
+                name: "Page editor",
+                email: "editor@example.test",
+                password: None,
+                role_ids: &[role.id],
+            },
+        )
+        .await?;
+    let editor = repo.user_context(user.id).await?;
+    let folder = tempfile::tempdir()?;
+    fs::create_dir(folder.path().join("old"))?;
+    fs::write(folder.path().join("old/README.md"), "# Setup")?;
+    let slug = &book.entity.slug;
+    let options = Options::default();
+    run(&repo, &admin, slug, folder.path(), &options).await?;
+    let chapters = repo.list_visible_entities(&editor, EntityType::Chapter).await?;
+    let chapter = chapters.first().ok_or("chapter missing")?;
+    let pages = repo.list_visible_entities(&editor, EntityType::Page).await?;
+    let page = pages.first().ok_or("page missing")?;
+    let before_chapter = repo.visible_mirror_source(&editor, chapter.key).await?;
+    let before_page = repo.visible_mirror_source(&editor, page.key).await?;
+
+    fs::rename(folder.path().join("old"), folder.path().join("new"))?;
+    let denied = run(&repo, &editor, slug, folder.path(), &options).await;
+    assert!(
+        matches!(denied, Err(MirrorError::Domain(DomainError::Forbidden))),
+        "expected a forbidden chapter update, got {denied:?}"
+    );
+    assert_eq!(
+        repo.visible_mirror_source(&editor, chapter.key).await?,
+        before_chapter
+    );
+    assert_eq!(repo.visible_mirror_source(&editor, page.key).await?, before_page);
+
+    let applied = run(&repo, &admin, slug, folder.path(), &options).await?;
+    assert_eq!(applied.chapters.updated, 1);
+    assert_eq!(
+        repo.visible_mirror_source(&admin, chapter.key).await?,
+        Some(("new".into(), None))
+    );
+    Ok(())
+}
