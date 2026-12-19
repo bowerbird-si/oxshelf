@@ -18,6 +18,8 @@ use std::collections::{HashMap, HashSet};
 
 mod wiki_fragment;
 
+pub(crate) use wiki_fragment::restore_initial_line_feeds;
+
 /// Generates scoped URL slugs.
 pub struct SlugGenerator<'a>(pub(crate) &'a Repository);
 
@@ -294,7 +296,7 @@ pub(crate) fn purify_wiki(input: &str) -> DomainResult<String> {
     }
     use dom_query::Document;
     let document = Document::fragment(input);
-    wiki_fragment::restore_initial_line_feeds(&document);
+    restore_initial_line_feeds(&document);
     document
         .select("[data-oxshelf-checkbox], [data-oxshelf-diagram]")
         .remove_attrs(&["data-oxshelf-checkbox", "data-oxshelf-diagram"]);
@@ -318,7 +320,7 @@ pub(crate) fn purify_wiki(input: &str) -> DomainResult<String> {
     }
     let cleaned = wiki_purifier()?.clean(&document.select("html").inner_html(), None)?;
     let document = Document::fragment(cleaned.as_str());
-    wiki_fragment::restore_initial_line_feeds(&document);
+    restore_initial_line_feeds(&document);
     for node in document.select("div[data-oxshelf-diagram]").nodes() {
         if let Some(value) = node.attr("data-oxshelf-diagram") {
             node.set_attr("drawio-diagram", &value);

@@ -184,6 +184,7 @@ pub fn prepare(path: &str, body: &str, title: Option<&str>) -> Result<Prepared, 
         root.prepend_html(markers.as_str());
         heading.remove_from_parent();
     }
+    crate::entities::restore_initial_line_feeds(&doc);
     let original = root.inner_html().to_string();
     let has_links = !candidates.is_empty() && doc.select(LINK_ATTRIBUTES).exists();
     let (html, anchors) = if candidates.is_empty() {
@@ -864,6 +865,7 @@ pub fn rewrite<'target>(
     }
     // Link edits can replace images with text and change URL attributes.
     // The wiki policy permits IDs on neither links nor images.
+    crate::entities::restore_initial_line_feeds(&doc);
     clean_html(file, &root(&doc).inner_html())
 }
 
@@ -1116,6 +1118,31 @@ mod tests {
             Err(RenderError::TooLarge { path, nodes, .. })
                 if path == "inventory.md" && nodes > SANITIZER_MAX_NODES
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn mirror_preserves_blank_lines_in_literal_blocks() -> Result<(), RenderError> {
+        for (markdown, expected) in [
+            ("<pre>\n\nNotes</pre>", "<pre>\n\nNotes</pre>"),
+            ("~~~\n\nNotes\n~~~", "<pre><code>\nNotes\n</code></pre>"),
+        ] {
+            let page = prepare("notes.md", markdown, None)?;
+            let PreparedHtml::Pending(original) = &page.html else {
+                panic!("expected the page to be serialized again during rewrite");
+            };
+            assert!(original.contains(expected), "{original:?}");
+            let stored = rewrite(
+                "notes.md",
+                "",
+                &page,
+                &FolderIndex::default(),
+                &BaseUrls::default(),
+                |_| None,
+                &mut LinkReport::default(),
+            )?;
+            assert!(stored.contains(expected), "{stored:?}");
+        }
         Ok(())
     }
 
