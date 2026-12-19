@@ -140,6 +140,9 @@ pub(super) async fn dispatch(req: &mut ApiRequest<'_>) -> ApiResult<Option<Respo
             };
             match repo.run(&req.actor, id, parent, &req.app.config).await {
                 Ok(entity) => Json(entity.attributes).into_response(),
+                Err(ImportUploadError::Domain(error @ DomainError::MirroredReadOnly { .. })) => {
+                    return Err(error.into());
+                }
                 Err(error) => {
                     formatted(
                         req,

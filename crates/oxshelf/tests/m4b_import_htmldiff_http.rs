@@ -262,6 +262,93 @@ async fn staged(app: &App, actor: &Auth, archive: &[u8]) -> Result<Value> {
 }
 
 #[tokio::test]
+async fn review_mirrored_import_status_book() -> Result {
+    review_mirrored_import_status(false).await
+}
+
+#[tokio::test]
+async fn review_mirrored_import_status_chapter() -> Result {
+    review_mirrored_import_status(true).await
+}
+
+async fn review_mirrored_import_status(chapter: bool) -> Result {
+    use oxshelf_core::{entities::ContainerInput, mirror::apply, models::EntityType};
+
+    live(move |f| async move {
+        let app = App::new(&f).await?;
+        let actor = f.repo.user_context(1).await?;
+        let book = f
+            .repo
+            .create_book(
+                &actor,
+                &ContainerInput {
+                    name: "Field guide",
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let folder = tempfile::tempdir()?;
+        std::fs::create_dir(folder.path().join("setup"))?;
+        std::fs::write(folder.path().join("setup/README.md"), "# Setup")?;
+        apply::run(
+            &f.repo,
+            &actor,
+            &book.entity.slug,
+            folder.path(),
+            &Default::default(),
+        )
+        .await?;
+
+        let (kind, parent_id) = if chapter {
+            let chapters = f.repo.list_visible_entities(&actor, EntityType::Chapter).await?;
+            ("chapter", chapters.first().ok_or("chapter missing")?.key.id)
+        } else {
+            ("book", book.entity.key.id)
+        };
+        let bytes = archive(&json!({"page":{"name":"Notes","html":"<p>Text</p>"}}), &[])?;
+        let staged = staged(&app, &app.admin, &bytes).await?;
+        let id = staged["id"].as_u64().ok_or("missing id")?;
+
+        let web_path = format!("/import/{id}");
+        let web = app
+            .request(
+                &app.admin,
+                &web_path,
+                Method::POST,
+                Some((
+                    "application/x-www-form-urlencoded",
+                    format!("parent={kind}%3A{parent_id}").into_bytes(),
+                )),
+            )
+            .await?;
+        assert_eq!(web.status(), StatusCode::FOUND);
+        assert_eq!(web.headers()[header::LOCATION], format!("/wiki{web_path}"));
+        let page = app.get(&app.admin, &web_path, StatusCode::OK).await?;
+        assert!(String::from_utf8(page)?.contains("read-only"));
+
+        let path = format!("/api/imports/{id}");
+        let data = json!({"parent_type":kind,"parent_id":parent_id});
+        let reply = app
+            .request(
+                &app.admin,
+                &path,
+                Method::POST,
+                Some(("application/json", serde_json::to_vec(&data)?)),
+            )
+            .await?;
+        let bytes = body(reply, &path, StatusCode::CONFLICT).await?;
+        let error: Value = serde_json::from_slice(&bytes)?;
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("read-only"))
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn portable_import_round_trips_book_chapter_and_page() -> Result {
     live(|f| async move {
         let mut app = App::new(&f).await?;
