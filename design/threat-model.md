@@ -502,26 +502,32 @@ This document describes the security boundaries, threats, and mitigations for `o
     overwritten on the next run; a forged request could try to bypass the read-only rule.
   - A run that fails halfway could look successful to a timer.
 - **Mitigation:**
-  - The root is resolved to its real path once. The walk never follows a symbolic link; each file is opened,
-    checked to be a regular file whose real path is inside the root, and read once through a bounded read.
-    Links are resolved as strings against the walk's index and never open a file. No command is run and no
-    network request is made.
-  - Hard limits fail the run before any write: 2 MiB per Markdown file, 10,000 files, 256 MiB in total,
-    64 KiB of front matter, 1,024-byte paths, 17 folder levels. YAML goes through
+  - The folder is opened once as a directory handle. Every subfolder and file is opened relative to its
+    parent's handle with "no follow" semantics, so no path component can be a symbolic link, and each
+    opened handle's type is checked before it is read once through a bounded read. An unreadable entry
+    fails the run, so a partial listing never plans deletions. Links are resolved as strings against the
+    walk's index and never open a file. No command is run and no network request is made.
+  - Hard limits fail the run before any write: 50,000 directory entries, 10,000 Markdown files, 2 MiB per
+    Markdown file and of generated HTML per page, 256 MiB in total, 64 KiB of front matter, 1,024-byte
+    paths, 17 folder levels; the report caps its lists. YAML goes through
     `laravel-rust-yaml-core` with its alias, depth and size limits; front matter must also pass
     `validate_frontmatter` (16 KiB, eight levels).
-  - Bodies always pass the wiki HTML purifier, whatever the content filtering setting, in whole-block
-    chunks within its per-call limits; generated IDs are restricted to the purifier's ID alphabet.
-  - Identity keys are namespaced (`id:` and `path:`), duplicates fail the run, and a record is matched at
-    most once. The mirror only touches entities recorded in its own tables, inside the one book it claimed;
+  - Bodies always pass the wiki HTML purifier, whatever the content filtering setting; input over its
+    per-call limits is purified in whole top-level blocks on every read and write path; generated IDs are
+    restricted to the purifier's ID alphabet.
+  - Identity keys are namespaced (`id:`, `path:`, `chapter:`, `folder:`), duplicates fail the run, exact
+    matches are reserved before any fallback, and a record is matched at most once. The mirror only touches entities recorded in its own tables, inside the one book it claimed;
     claiming requires an existing, empty book whose permissions the operator set beforehand.
-  - Base URLs must be absolute `http`/`https` URLs without user information; joined URLs are re-checked and
-    still pass the purifier's scheme filter. Unresolved links lose their `href`.
-  - The read-only check sits in the permission layer used by every write path, before any administrator
-    shortcut; only the mirror's crate-private repository flag bypasses it. Tests cover each web, REST and
-    MCP write path.
-  - Each run plans fully before writing, holds a lease so runs never interleave, writes each step with its
-    record, and exits non-zero on any error after reporting what was applied.
+  - Base URLs must be absolute `http`/`https` URLs without user information, query or fragment; joined
+    URLs must keep the base's origin and still pass the purifier's scheme filter. Path segments are decoded
+    once and an encoded separator is rejected. Unresolved links lose their `href`.
+  - The read-only check runs inside each mutation's transaction after its ordinary authorization (so an
+    unauthorized caller never learns a source path), administrators included; only the mirror's
+    crate-private repository flag bypasses it. Tests cover each web, REST and MCP write path, sorting,
+    media, revisions and metadata.
+  - Each run plans fully before writing and applies in one domain transaction under the domain lock, so
+    runs, `mirror:detach` and other writers never interleave and a failure rolls everything back with a
+    non-zero exit.
   - `mirror_document` and `mirror_front_matter` fuzz targets with committed corpora cover the front matter
     splitter and YAML mapping, heading slugs and ID encoding, anchor rewriting and link resolution.
 

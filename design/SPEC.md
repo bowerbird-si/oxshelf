@@ -618,18 +618,23 @@ webhook or network request is involved, and keeping the folder current is the op
 - **Links:** relative links between mirrored files, fragments included, become permalinks to the mirrored
   pages. Links to other files or outside the folder use `--files-url` / `--images-url` when given;
   otherwise they lose their target and are reported. Nothing points at a wrong page.
-- **Read-only:** mirrored pages and chapters, and new content in a mirrored book, are refused through the
-  web UI, REST API (409) and MCP server with a message naming the source file. The page shows the file it
-  comes from. `oxshelf mirror:detach --book=<slug>` makes the content ordinary and editable again.
-- **Safety:** the walk never follows symbolic links, checks real-path containment and size limits, and
-  runs no command. Front matter and link handling have fuzz targets (T40).
+- **Read-only:** each write operation refuses mirrored pages and chapters, and new content in a mirrored
+  book, after its ordinary authorization, through the web UI, REST API (409) and MCP server, with a message
+  naming the source file. Comments, permissions and deleting the whole book stay available. The page shows
+  the file it comes from. `oxshelf mirror:detach --book=<slug>` makes the content ordinary and editable
+  again.
+- **Safety:** the walk opens every folder and file relative to its parent's handle without following
+  symbolic links, enforces entry, size and depth limits, and runs no command. Front matter and link
+  handling have fuzz targets (T40). Pages over the purifier's per-call limits are sanitized in whole
+  top-level blocks, on every read and write path.
 - **Report:** `--dry-run` prints the plan and writes nothing; every run reports created, updated, moved,
   removed and unchanged entries and every unresolved link; errors exit non-zero (`--json` for machines).
+  A run applies in one domain transaction, so a failure leaves nothing half-done.
 - **Storage:** additive `oxshelf_mirrors` and `oxshelf_mirror_entries` tables in the `oxshelf_migrations`
   ledger on SQLite, PostgreSQL, MySQL and MariaDB.
 
 ## Deferred post-v2 work
 
 Two-Way Git Sync (`GIN-5058`) and 3rd-party wiki importers are deferred post-v2. Its first slice, the one-way
-Markdown folder mirror (ADR 0017), is shipped; two-way sync, Git operations inside OxShelf, credentials and
+Markdown folder mirror, is specified above (ADR 0017); two-way sync, Git operations inside OxShelf, credentials and
 push webhooks remain deferred. CRDT multiplayer (`GIN-4916`) is canceled.

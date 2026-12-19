@@ -27,46 +27,77 @@ oxshelf mirror:detach --book=<slug>
 
 - The target book must already exist. The operator creates it in the web UI and sets its permissions
   first, so mirrored content is never visible under default permissions, not even for one run.
-- The first run claims the book. The book must then hold no chapters or pages, published or draft, so the
-  mirror never takes over content someone wrote. A claimed book is recorded in `oxshelf_mirrors`.
-- The book itself stays the operator's: name, description, cover, shelves, permissions and deletion.
-  The mirror owns the chapters and pages it creates, and nothing else.
+- The first run claims the book. Under the domain lock, in the same transaction that writes the first
+  content, the book must hold no chapters or pages (published, draft or in the recycle bin) and have no
+  sort rule, so the mirror never takes over content someone wrote. A claimed book is recorded in
+  `oxshelf_mirrors`.
+- The book itself stays the operator's: name, description, cover, shelves, permissions and deletion. The
+  mirror owns the chapters and pages it creates, and nothing else.
 - Writes run as `--user` (default: the first administrator, as other maintenance commands do). Normal
-  permission checks apply to that user; activity and revisions are attributed to it. Each revision summary
-  is `Mirrored from <path>`.
+  permission checks apply to that user; activity and revisions are attributed to it. Revision summaries
+  are `Mirrored from <path>` (truncated to the summary column).
 - `--id-key` (default `id`) is stored on the first run. A later run with a different key is a usage error,
   because changing it would re-identify every page.
-- `mirror:detach` deletes the mirror's records for the book. Its pages and chapters become ordinary,
-  editable content. Nothing else changes.
+- `mirror:detach` deletes the mirror's records for the book in one domain transaction. Its pages and
+  chapters become ordinary, editable content. Nothing else changes.
+- Deleting the book is allowed. While the book is in the recycle bin, the mirror refuses to run and says
+  so; restoring the book makes it runnable again; permanently deleting the book deletes the mirror's
+  records.
+- The command uses the same domain hooks as the web server (search index, references, embedding
+  staleness), so search, backlinks and the knowledge graph stay current.
 - No Git operation, no shell command, no network request. The command reads the folder and writes the
   database.
+- The command needs a Unix platform (it relies on `openat`-style directory handles, section 2); elsewhere
+  it exits with a usage error.
 
 ### 2. Reading the folder
 
-- The folder is resolved to its real path once. The walk never follows a symbolic link: a link to a file
-  or a folder is skipped and listed in the report. Each file is opened, checked to be a regular file whose
-  real path lies inside the root, and read once into memory through a bounded read.
+- The folder is opened once as a directory handle. The walk opens every subfolder and file relative to its
+  parent's handle with "no follow" and "directory" flags, so no path component can be a symbolic link, and
+  checks the type of every opened handle before use. A symbolic link anywhere is skipped and listed in the
+  report. Files are read once, through the opened handle, with a bounded read.
 - Pages are regular files whose name ends in `.md` (any case). Entries whose name starts with `.` are
-  ignored (`.git`, `.github`). Other regular files are not mirrored but are indexed as link targets.
+  ignored (`.git`, `.github`). Other regular files are not read; they are indexed as link targets.
 - Names that are not valid UTF-8 are skipped and listed in the report.
-- Limits, each a run error rather than a skip: 2 MiB per Markdown file (the Markdown renderer's limit),
-  10,000 Markdown files, 256 MiB of Markdown in total, 64 KiB of front matter, 1,024 bytes of relative
-  path, and a folder depth that fits the 16-level sub-page limit (17 folder levels).
+- Limits, each a run error before any planning: 50,000 directory entries in total, 10,000 Markdown files,
+  2 MiB per Markdown file (the Markdown renderer's limit), 256 MiB of Markdown in total, 64 KiB of front
+  matter, 1,024 bytes of relative path, a folder depth that fits the 16-level sub-page limit (17 folder
+  levels), and 2 MiB of generated HTML per page (the Markdown export's conversion limit). The report lists
+  at most 10,000 unresolved links and warnings, then counts the rest.
+- An entry that cannot be read (permissions, I/O error, a folder that changes type mid-walk) is a run
+  error: a partial listing never plans deletions.
 
-### 3. Page identity and change detection
+### 3. Identity, matching and change detection
 
-- A page's identity is `id:<value>` when its front matter has the identity key (a string or integer,
-  1–200 bytes, no control characters), otherwise `path:<relative path>`. Two files with the same id are a
-  run error.
-- An existing mirrored page is matched to a file in this order, each record used at most once: the same
-  identity; then the same recorded relative path (a file gained or lost its id); then, among records left
-  unmatched and files left unmatched, the same SHA-256 of the file bytes when that pairing is unique (a file
-  renamed or moved without an id). A renamed and edited file without an id is a removal and a creation.
-- Each record keeps the SHA-256 of the source bytes and of the generated page (name, HTML, tags, status,
-  front matter) plus the page's revision count after the mirror's last write. A page is rewritten only when
-  the generated hash or the revision count differs. Placement (chapter, parent page, order) is compared with
-  the live rows and changed only when it differs. A second run over unchanged files therefore writes
-  nothing: no revision, no activity, no row update.
+- A Markdown file's identity is `id:<value>` when its front matter has the identity key (a string or
+  integer, 1–200 bytes, no control characters), otherwise `path:<relative path>`. Two files with the same
+  id are a run error.
+- A first-level folder's chapter is `chapter:<folder path>`. A deeper folder's page is its `README.md`'s
+  identity when the folder has one, otherwise `folder:<folder path>` (a generated index page).
+- Existing records are matched to the folder's items in rounds; each record and item is used at most once,
+  and exact matches are reserved before any fallback:
+  1. The same identity.
+  2. Gaining or losing an id: a `path:` record whose path is now a file with an id, or an `id:` record
+     whose last recorded path is now a file without an id.
+  3. A README appearing or disappearing in a deeper folder: a `folder:` record and a new README in that
+     folder, or a README record and a new `folder:` page for the README's old folder.
+  4. Renames without an id: among unmatched `path:` records and unmatched id-less files, the same SHA-256
+     of the file bytes, only when the pairing is unique both ways.
+  Everything left over is created or removed. A file renamed and edited in the same change without an id
+  is a removal and a creation. A renamed first-level folder is a new chapter; its pages follow the rules
+  above.
+- Two `README.md` names in one folder that differ only in case are a run error. Natural name order ties are
+  broken by the exact name bytes.
+- Change detection compares the generated values with the live rows, field by field: name, HTML, tags,
+  workflow status, front matter, placement (book, chapter, parent page, priority), and the mirror record's
+  source path and URL. Only differing fields are written:
+  - a different name or HTML publishes a new revision (with activity);
+  - different tags, status or front matter are written without a revision;
+  - a different placement is a move or a priority update;
+  - a different source path or URL updates only the mirror record.
+  A run over unchanged files therefore writes nothing: no revision, activity, index or row update. A page
+  changed behind the mirror's back (for example by `bookstack:update-url`) is put back.
+- Each record keeps the SHA-256 of its file's bytes, for rename detection only.
 
 ### 4. Folder to hierarchy
 
@@ -84,8 +115,9 @@ The folder becomes one book, so every relative link between its files can resolv
 | A subfolder with no Markdown file anywhere below it | Nothing (its files stay link targets) |
 
 - `README.md` is matched without regard to case.
-- A chapter's name is its folder README's title (see 5), otherwise the folder name. Its description is the
-  README's `description` front matter value when it is a string, otherwise empty.
+- A chapter's name is its folder README's name (section 5) when it has one, otherwise the folder name. Its
+  description is the README's `description` front matter value when that is a string, otherwise empty.
+- A generated folder page is named after the folder and lists links to its entries in order.
 - Order inside each container: the README first, then subfolders, then files, each in natural name order
   (`2-setup` before `10-deploy`). The mirror sets priorities to that order.
 - A four-level tree gives chapter → folder page → sub-page → sub-page, far inside the 16-level limit.
@@ -93,13 +125,16 @@ The folder becomes one book, so every relative link between its files can resolv
 ### 5. Front matter and names
 
 - Front matter is a YAML mapping between a first line `---` and the next line that is `---` or `...`; a
-  leading byte-order mark is allowed. It is removed from the body. YAML is parsed by
-  `laravel-rust-yaml-core` with its alias, depth and size limits, behind one internal function. A sequence
-  or scalar at the top level, a tagged value or invalid YAML is a run error naming the file.
+  leading byte-order mark is allowed. An unclosed block is not front matter. The block is removed from the
+  body. YAML is parsed by `laravel-rust-yaml-core` with its alias, depth and size limits and date-time
+  parsing on, behind one internal function. A sequence or scalar at the top level, a tagged value or
+  invalid YAML is a run error naming the file.
 - `title` (a string) becomes the page name. Without it, the text of a leading level-1 heading is the name;
   without that, the file name without `.md`. A leading level-1 heading whose text equals the page name is
-  dropped from the body, so the name is not shown twice.
+  removed from the body after heading IDs are assigned (section 7).
 - `tags`: a sequence of strings (tag names) or a mapping (tag name to value). At most 50.
+- Names, tag names and tag values are normalized as OxShelf normalizes them and must fit their 191-character
+  columns; a longer value is a run error naming the file.
 - `status` maps to the workflow status, ignoring case and surrounding spaces:
 
   | Front matter value | Workflow status |
@@ -114,113 +149,144 @@ The folder becomes one book, so every relative link between its files can resolv
   after conversion to JSON (dates and times as ISO 8601 strings, non-string keys as strings). It must pass
   `validate_frontmatter`; otherwise the run fails naming the file.
 
-### 6. Rendering and storage
+### 6. Rendering, sanitizing and storage
 
 - The body is rendered by the same Markdown dialect as OxShelf's Markdown editor (CommonMark, tables, task
   lists, strikethrough, raw HTML), then transformed (sections 7 and 8), then sanitized by the wiki HTML
   purifier. The purifier always runs for mirrored pages, whatever the content filtering setting.
-- The purifier limits one call to 1 MiB and 8,192 nodes. The mirror purifies the rendered body in chunks
-  of whole top-level blocks, so pages up to the 2 MiB source limit are stored complete. A single block
-  over the purifier's limits is a run error naming the file. The web reader gets the same chunked fallback
-  the REST API already uses for stored HTML over the limit.
-- Mirrored pages are stored as HTML pages: the page's `markdown` column stays empty. Every read path (reader,
-  REST API, MCP, exports, search, references) then sees the same rewritten links and heading IDs. The file
-  stays the Markdown source.
-- Fenced `mermaid` blocks render as `<pre><code class="language-mermaid">`, which the reader draws. A test
-  proves the class survives the purifier and a browser test proves the diagrams are drawn.
+- The purifier limits one call to 1 MiB and 8,192 nodes. `purify_wiki` gains one bounded, whole-block mode:
+  input over either limit is split into whole top-level nodes, purified in batches within the limits, and
+  joined. Publication and every later preparation (reader, heading discovery, wikilink decoration, REST,
+  MCP, exports) use it, so a page that publishes also reads and exports. A single top-level node over the
+  limits fails as before; for a mirrored page that is a run error naming the file.
+- Mirrored pages are stored as HTML pages: the page's `markdown` column stays empty, so every read path sees
+  the same rewritten links and heading IDs. Consequences, documented in the guide:
+  - REST and MCP page reads return the HTML and an empty `markdown` field;
+  - the Markdown export converts the HTML, as for any HTML page (hence the 2 MiB generated-HTML limit);
+  - ZIP exports carry the HTML;
+  - after `mirror:detach`, editing a page opens it as an HTML page in the block editor.
+- Fenced `mermaid` blocks render as `<pre><code class="language-mermaid">`, which the reader draws through
+  its bundled, sanitizing Mermaid runtime. Tests prove the class survives the purifier, and a browser test
+  proves flowchart, sequence, state, `xychart-beta`, Gantt, ER and timeline diagrams are drawn.
 
 ### 7. Heading IDs and anchors
 
-- Each heading gets the ID GitHub would give it: the github-slugger rules (lowercase; remove characters that
-  are not letters, numbers, marks, connector punctuation, spaces or hyphens; each space becomes `-`; a
-  repeated slug gets `-1`, `-2`, … as github-slugger counts them) applied to the heading's text.
-- The purifier only keeps IDs that start with an ASCII letter and use `A-Z a-z 0-9 _ - : .`. A slug that
-  does not fit (it starts with a digit, or has non-ASCII letters) is stored as `h-` followed by an escaped
-  form: characters outside `a-z 0-9 _ -` become `.` and the lowercase hex of their UTF-8 bytes
-  (`Über uns` → slug `über-uns` → ID `h-.c3.bcber-uns`). A clash with another ID in the page gets a numeric
-  suffix.
-- A heading that already has an `id` in raw HTML keeps it. A raw `<a id="…">` or `<a name="…">` anchor
-  (which the purifier would strip) becomes `<span id="…">` before purification.
-- Each page keeps an anchor map: written fragment (GitHub slug, or raw anchor name) to stored ID. Links use
-  the map (section 8), so a `#fragment` written the GitHub way lands on the heading.
+- Each heading's GitHub ID is computed with the github-slugger rules (lowercase; remove characters that are
+  not letters, numbers, marks, connector punctuation, spaces or hyphens; each space becomes `-`; a repeated
+  slug gets `-1`, `-2`, … as github-slugger counts them) over the heading's text, for every heading in
+  document order, before any heading is removed. Test vectors are generated from github-slugger 2.0.0 and
+  committed with the command that produced them.
+- The purifier keeps only IDs that start with an ASCII letter and use `A-Z a-z 0-9 _ - : .`. An ID that does
+  not fit (it starts with a digit, or has non-ASCII letters) is stored as `h-` followed by an escaped form:
+  characters outside `a-z 0-9 _ -` become `.` and the lowercase hex of their UTF-8 bytes (`Über uns` → slug
+  `über-uns` → ID `h-.c3.bcber-uns`). The same encoding applies to IDs from raw HTML.
+- Precedence: IDs present in raw HTML (on headings or other elements) are reserved first, in document order.
+  A raw `<a id="…">` or `<a name="…">` anchor, which the purifier would strip, becomes `<span id="…">`
+  (with the anchor's link, if any, kept after it). Heading IDs are then assigned; an encoded heading ID that
+  clashes with a reserved or earlier ID gets the next free numeric suffix.
+- The removed title heading leaves an empty `<span>` with its ID at the top of the body, so its fragment
+  still lands.
+- Each page keeps an anchor map: written fragment (the GitHub slug, or a raw anchor's name) to stored ID.
+  Links use it (section 8), so a `#fragment` written the GitHub way lands on the heading.
+- A browser test checks the final scroll position for a rewritten fragment link under an `APP_URL` with a
+  path, for an ordinary click (which the reader routes through Inertia) and for a new tab.
 
 ### 8. Links
 
 All `a[href]` and `img[src]` in the rendered body are examined, which covers inline links, reference links,
-autolinks and raw HTML.
+autolinks and raw HTML. Each value is split into path, query and fragment before decoding; each path
+segment is percent-decoded once.
 
 | Link | Result |
 | --- | --- |
 | Has a scheme (`https:`, `mailto:`) or starts with `//` | Unchanged (the purifier still filters schemes) |
-| `#fragment` | The same page's anchor map; unknown fragments stay and are reported as `anchor` |
-| Relative, to a mirrored Markdown file | `{APP_URL}/link/{page id}` plus the mapped fragment. An unknown fragment is dropped (the link lands at the top of the page) and reported as `anchor` |
-| Relative, to a folder with a README page or folder page | That page; a first-level folder without a README links to its chapter |
-| Relative, to another file inside the folder | With `--files-url`: that URL joined with the path (images use `--images-url`, which defaults to `--files-url`). Without: unresolved `unmirrored` |
-| Relative, leaving the folder | With the matching base URL: joined by URL resolution. Without: unresolved `outside` |
-| Relative, to nothing | Unresolved `missing` |
-| Relative, to a skipped file (symbolic link, hidden, not UTF-8) | Unresolved `skipped` |
+| `#fragment` only | The same page's anchor map; an unknown fragment stays and is reported as `anchor` |
+| Starts with `/` (relative to a repository root the mirror cannot know) | Unresolved `root-relative` |
+| Query only (`?…`), or a decoded segment holding `/`, `\` or NUL | Unresolved `invalid` |
+| A link to a mirrored Markdown file | `{APP_URL}/link/{page id}` plus the mapped fragment. A query is dropped and reported as `query`; an unknown fragment is dropped (the link lands at the top of the page) and reported as `anchor` |
+| A link to a folder with a README page or folder page | That page, same fragment rules |
+| A link to a first-level folder without a README | The chapter's URL; a fragment is dropped and reported as `anchor` |
+| An image to a mirrored Markdown file or a folder | Unresolved `unmirrored` |
+| A link or image to another file inside the folder | With `--files-url` (images: `--images-url`, defaulting to `--files-url`): the base URL plus the re-encoded path, query and fragment kept. Without: unresolved `unmirrored` |
+| Leaving the folder | With the matching base URL: joined by URL resolution, kept only when the result has the base's origin. Otherwise unresolved `outside` |
+| To nothing | Unresolved `missing` |
+| To a skipped entry (symbolic link, hidden, not UTF-8) | Unresolved `skipped` |
 
-- Paths are percent-decoded and normalized (`.`, `..`) against the linking file's folder, without touching
-  the filesystem; the walk's index answers whether a target exists. A query string is kept for files URLs.
+- Paths are normalized (`.`, `..`) against the linking file's folder without touching the filesystem; the
+  walk's index answers whether a target exists.
 - An unresolved link keeps its text and loses its `href`; an unresolved image is replaced by its alt text.
   Nothing points at a wrong page.
 - Permalinks (`/link/{id}`) keep a page's links stable when another page is renamed. They are built from
-  `APP_URL`, so the cross-link parser records them as references and backlinks work. Changing `APP_URL`
-  changes the generated pages, and the next run rewrites them.
+  `APP_URL`, including a path mount, so the cross-link parser records them as references and backlinks
+  work. Changing `APP_URL` changes the generated pages, and the next run rewrites them.
 - `--files-url` and `--images-url` must be absolute `http` or `https` URLs ending in `/`, without user
-  information. The page header's "mirrored from" note links to `--files-url` joined with the file's path.
+  information, query or fragment. The "mirrored from" note links to `--files-url` plus the file's path.
 
 ### 9. Read-only mirrored content
 
 - A new `DomainError::MirroredReadOnly { source_path }` (the enum is `#[non_exhaustive]`, so this is
   additive) with the message: "This page is mirrored from `<path>` and is read-only. Change the file and run
-  the mirror again." (chapters say "chapter").
-- The check sits in the permission layer every write goes through, before any administrator shortcut:
-  - mirrored pages refuse updates, drafts, deletion, moves, re-parenting, sorting, revision restore and
-    deletion, workflow status, front matter, tags, template flag, attachments and image uploads;
-  - mirrored chapters refuse updates, deletion, moves and new pages;
-  - a claimed book refuses new pages and chapters and moves into it;
-  - comments, favourites, watches and entity permissions stay available.
-- Only the mirror can write, through a crate-private flag on its own repository handle; no public API
-  can set it.
+  the mirror again." (chapters and the book say "chapter" and "book").
+- The check runs inside each mutation's transaction, after its ordinary authorization, so a caller without
+  the permission still gets "forbidden" or "not found" and never learns the source path. It covers:
+  - mirrored pages: content and name updates, drafts and autosaves, publishing, deletion, moves (as source),
+    re-parenting, copying into a mirrored container, revision restore and deletion, tags, workflow status,
+    front matter, the template flag, and attachments and images (upload, update, delete, transfer);
+  - mirrored chapters: updates, deletion, moves, new pages, moves and copies into them;
+  - a claimed book: new pages and chapters, moves and copies into it, and assigning a sort rule;
+  - sort operations that would reorder mirrored items.
+- Still allowed: comments, favourites, watches, entity permissions, the book's own settings, deleting the
+  whole book (its cascade does not stop at mirrored pages), and recycle-bin restore and purge.
+- Only the mirror can write, through a crate-private flag on its own repository handle; no public API can
+  set it.
 - Web: the page shows "Mirrored from `<path>`" (a link when `--files-url` was given) and no edit, move or
   delete actions; a write request is refused with the message. REST API: HTTP 409 with the message in
-  BookStack's error shape. MCP: a tool error with the message. 409 because the caller may hold the
-  permission; the page's state refuses the write, and 403 keeps meaning "permission".
+  BookStack's error shape. MCP: a tool error with the message (mapped explicitly, not a generic failure).
+  409 because the caller may hold the permission; the page's state refuses the write, and 403 keeps
+  meaning "permission".
+- When a file disappears, the mirror moves its page to the recycle bin and deletes the page's record in the
+  same transaction. A restored page is an ordinary, editable page; the mirror leaves it alone. If the file
+  comes back, the mirror creates a new page.
 
 ### 10. Plan, apply and report
 
-- Every run first builds a plan in memory: scan, parse, render, match, and compare with the database. Any
-  file error stops the run before a write, listing every error found, with a non-zero exit.
-- `--dry-run` prints the plan and writes nothing. It needs the claimed (or claimable) book.
-- Applying takes a lease on the mirror's row (a token and expiry), so two runs never interleave; the plan
-  is checked again under the lease. Pages to create are first inserted as drafts so every page has an ID
-  before any content is written; then content is published (one revision per new page), placement is
-  updated, and removed files go to the recycle bin (children moved first, empty chapters last). Each step
-  is its own transaction, and each record is written with its step. A failure stops the run, reports what
-  was applied, and exits 1; the next run converges.
+- Every run first builds a plan in memory without writing: scan, parse, render, match, and compare with the
+  database. Pages to be created get symbolic IDs, so the plan (and `--dry-run`) can show links between new
+  pages, cycles included. Any file error stops the run here, listing every error found, with exit 1.
+- `--dry-run` prints the plan and writes nothing.
+- Applying happens in one domain transaction: the plan is checked again under the lock (the claim
+  included), new pages are inserted as drafts so every page has an ID, links are resolved to those IDs,
+  content is published (one revision per new page), placement is updated, removed files go to the recycle
+  bin (children moved first, empty chapters last), references are refreshed for every page whose outgoing
+  links changed once all targets are published, and the transaction commits. An empty plan commits
+  nothing. Any failure rolls the whole run back and exits 1: there is no partial state.
+- The domain lock serialises runs, `mirror:detach`, book deletion and every other write. A large first run
+  holds it for its duration; the guide says to schedule first runs of large folders when writers are quiet.
 - The report, as text or `--json`, lists pages and chapters created, updated, moved, removed and unchanged;
   links rewritten to pages and to files URLs; every unresolved link (file, link as written, kind); and
-  warnings (skipped entries, unknown status values). Exit codes: 0 success (with or without unresolved
-  links), 1 file, database or I/O error, 2 usage error.
+  warnings (skipped entries, unknown status values, dropped queries). Exit codes: 0 success (with or
+  without unresolved links), 1 file, database or I/O error, 2 usage error.
 
 ### 11. Schema
 
 One additive ledger batch, `2026_12_19_000001_create_markdown_mirror_tables`, on SQLite, PostgreSQL,
-MySQL and MariaDB, with exact-byte collations for keys and paths:
+MySQL and MariaDB, appended after the existing batches on every path (native DDL batches, the MySQL batch
+list, a fresh install):
 
-- `oxshelf_mirrors`: `id`, `book_id` (unique), `id_key`, `lease_token`, `lease_expires_at`, timestamps.
-- `oxshelf_mirror_entries`: `mirror_id`, `identity`, `entity_type`, `entity_id`, `source_path`,
-  `source_url`, `source_hash`, `output_hash`, `revision_count`, timestamps. Primary key
-  `(mirror_id, identity)`; unique `(entity_type, entity_id)`; cascade delete with the mirror.
+- `oxshelf_mirrors`: `id`, `book_id` (unique), `id_key`, timestamps.
+- `oxshelf_mirror_entries`: `mirror_id`, `identity_hash` (SHA-256 of the identity, 64 hex characters,
+  exact-byte collation), `identity` (text), `entity_type`, `entity_id`, `source_path` (text), `source_url`
+  (text, nullable), `source_hash` (64 hex characters), timestamps. Primary key `(mirror_id, identity_hash)`,
+  which fits MySQL's index budget; unique `(entity_type, entity_id)`; cascade delete with the mirror.
 
-`oxshelf migrate-db` copies and verifies both tables.
+`oxshelf migrate-db` recognises sources from before and after this batch, copies both tables and verifies
+them. Permanently deleting a claimed book deletes its mirror.
 
 ### 12. Out of scope
 
 Two-way sync, Git operations, credentials, webhooks or any trigger inside OxShelf, uploading images or
-files into OxShelf's media storage, a custom sort key in front matter, and mirroring several folders into
-one book. These stay with GIN-5058 or later work.
+files into OxShelf's media storage, a custom sort key in front matter, keeping a page's Markdown source in
+OxShelf, and mirroring several folders into one book. These stay with GIN-5058 or later work.
 
 ## Consequences
 
@@ -229,5 +295,7 @@ one book. These stay with GIN-5058 or later work.
   broken, and the report lists them.
 - Mirrored pages cannot drift from their files through OxShelf. Detaching the mirror is the way to make
   them editable.
-- Files without an identity key lose page continuity when renamed and edited in the same change; the
-  docs recommend an `id` for pages that others link to from outside.
+- Pages above the purifier's per-call limits become readable everywhere, mirrored or not.
+- Files without an identity key lose page continuity when renamed and edited in the same change; the guide
+  recommends an `id` for pages that others link to from outside.
+- A large first run briefly blocks other writers.
