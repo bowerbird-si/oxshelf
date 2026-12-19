@@ -501,6 +501,8 @@ This document describes the security boundaries, threats, and mitigations for `o
   - A mirrored page edited through the web UI, REST API or MCP would silently diverge from its file, or be
     overwritten on the next run; a forged request could try to bypass the read-only rule.
   - A run that fails halfway could look successful to a timer.
+  - A restriction set on a mirrored chapter or page could lapse silently: a renamed or re-created folder
+    would come back as new content without the restriction.
 - **Mitigation:**
   - The folder is opened once as a directory handle. Every subfolder and file is opened relative to its
     parent's handle with "no follow" semantics, so no path component can be a symbolic link, and each
@@ -525,6 +527,9 @@ This document describes the security boundaries, threats, and mitigations for `o
     unauthorized caller never learns a source path), administrators included; only the mirror's
     crate-private repository flag bypasses it. Tests cover each web, REST and MCP write path, sorting,
     media, revisions and metadata.
+  - Renamed folders keep their chapter or folder page (and its permissions) by matching where their files
+    came from; a run that would remove content with its own entity permissions fails closed unless
+    `--allow-restricted-removal` is given.
   - Each run plans fully before writing and applies in one domain transaction under the domain lock, so
     runs, `mirror:detach` and other writers never interleave and a failure rolls everything back with a
     non-zero exit.

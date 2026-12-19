@@ -21,7 +21,8 @@ stays outside OxShelf.
 
 ```
 oxshelf mirror:markdown <folder> --book=<slug> [--user=<email>] [--id-key=<key>]
-                        [--files-url=<url>] [--images-url=<url>] [--dry-run] [--json]
+                        [--files-url=<url>] [--images-url=<url>] [--allow-restricted-removal]
+                        [--dry-run] [--json]
 oxshelf mirror:detach --book=<slug>
 ```
 
@@ -83,9 +84,12 @@ oxshelf mirror:detach --book=<slug>
      folder, or a README record and a new `folder:` page for the README's old folder.
   4. Renames without an id: among unmatched `path:` records and unmatched id-less files, the same SHA-256
      of the file bytes, only when the pairing is unique both ways.
+  5. Renamed folders: an unmatched `chapter:` or `folder:` record continues as a new chapter or generated
+     folder page when more than half of the new folder's matched Markdown files were, before this run,
+     inside that record's folder, and that pairing is unique both ways. The chapter or page keeps its ID,
+     so permissions set on it stay.
   Everything left over is created or removed. A file renamed and edited in the same change without an id
-  is a removal and a creation. A renamed first-level folder is a new chapter; its pages follow the rules
-  above.
+  is a removal and a creation.
 - Two `README.md` names in one folder that differ only in case are a run error. Natural name order ties are
   broken by the exact name bytes.
 - Change detection compares the generated values with the live rows, field by field: name, HTML, tags,
@@ -248,6 +252,23 @@ segment is percent-decoded once.
   same transaction. A restored page is an ordinary, editable page; the mirror leaves it alone. If the file
   comes back, the mirror creates a new page.
 
+### 9a. Permissions on mirrored content
+
+Operators restrict parts of a mirrored book by setting entity permissions on mirrored chapters and pages.
+The mirror never reads or writes entity permissions, and it must never let a restriction lapse silently:
+
+- Updates, moves and renames keep the page's or chapter's ID, so its own permissions stay. A file moved to
+  another folder takes the permissions of its new place, like a page moved in the web UI; that follows the
+  author's change.
+- New chapters and pages inherit from where they are created, as any new content does.
+- Fail closed: a run that would remove a chapter or page that has its own entity permissions stops before
+  writing, names each one, and exits 1, unless `--allow-restricted-removal` is given. This catches a
+  restricted folder that was renamed beyond recognition or removed: when it comes back, its new chapter
+  would otherwise start without the restriction. The guide tells operators to move the restriction (or
+  restrict the book) first, then rerun with the flag.
+- Tests cover a chapter and a page restriction across an unchanged run, a content update, a file rename
+  with and without an id, a folder rename, and a removal (refused without the flag).
+
 ### 10. Plan, apply and report
 
 - Every run first builds a plan in memory without writing: scan, parse, render, match, and compare with the
@@ -295,6 +316,8 @@ OxShelf, and mirroring several folders into one book. These stay with GIN-5058 o
   broken, and the report lists them.
 - Mirrored pages cannot drift from their files through OxShelf. Detaching the mirror is the way to make
   them editable.
+- One folder is one book. Links between two separately mirrored folders cannot resolve, so a documentation
+  tree with several sections is mirrored as one book with its sections as chapters.
 - Pages above the purifier's per-call limits become readable everywhere, mirrored or not.
 - Files without an identity key lose page continuity when renamed and edited in the same change; the guide
   recommends an `id` for pages that others link to from outside.

@@ -620,7 +620,9 @@ webhook or network request is involved, and keeping the folder current is the op
   otherwise they lose their target and are reported. Nothing points at a wrong page.
 - **Read-only:** each write operation refuses mirrored pages and chapters, and new content in a mirrored
   book, after its ordinary authorization, through the web UI, REST API (409) and MCP server, with a message
-  naming the source file. Comments, permissions and deleting the whole book stay available. The page shows
+  naming the source file. Comments, permissions and deleting the whole book stay available. Entity
+  permissions on mirrored chapters and pages survive updates, moves and renames; a run that would remove
+  restricted content stops unless `--allow-restricted-removal` is given. The page shows
   the file it comes from. `oxshelf mirror:detach --book=<slug>` makes the content ordinary and editable
   again.
 - **Safety:** the walk opens every folder and file relative to its parent's handle without following
