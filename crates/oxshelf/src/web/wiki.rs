@@ -330,7 +330,7 @@ async fn parent_view(req: &WebRequest<'_>, row: &Entity) -> Result<Value> {
 }
 
 async fn page_data(req: &WebRequest<'_>, page: &Page) -> Result<Value> {
-    let html = ContentOptions::prepare_for_read(&page.html)?;
+    let (_, html) = ContentOptions::default().prepare(&page.html)?;
     page_view_data(req, page, html).await
 }
 
@@ -3576,7 +3576,7 @@ async fn v2_page_headings_for_actor_inner(
     let rendered = if page.html.contains("{{@") {
         PageIncludeParser::new(&app.repo, actor).render(page).await?
     } else {
-        ContentOptions::prepare_for_read(&page.html)?
+        ContentOptions::default().prepare(&page.html)?.1
     };
     let (_, headings, _) =
         v2_prose_for_actor_inner(app, actor, page, &rendered, resolve_heading_anchors).await?;

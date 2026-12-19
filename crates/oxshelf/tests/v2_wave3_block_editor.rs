@@ -4415,7 +4415,7 @@ async fn template_search_and_conversion_keep_visibility_native_source_and_diagno
 }
 
 #[tokio::test]
-async fn large_pages_respect_write_limits_and_legacy_pages_remain_readable() -> Result {
+async fn large_pages_enforce_write_view_and_html_export_limits_with_rest_fallback() -> Result {
     let wiki = Wiki::new(true).await?;
     let token = wiki.token().await?;
     let paragraph = format!("<p>{}</p>", "x".repeat(1_048_576 / 2 - 7));
@@ -4459,11 +4459,11 @@ async fn large_pages_respect_write_limits_and_legacy_pages_remain_readable() -> 
         let response = wiki
             .request(Method::GET, &path, None, Some(SESSION), false)
             .await?;
-        assert_eq!(response.status(), StatusCode::OK, "{name} reader");
-        let body = response.text().await?;
-        let props = crate::inertia_test::parse_props(&body).ok_or("missing reader props")?;
-        let prose = props["screen"]["html"].as_str().ok_or("missing reader HTML")?;
-        assert!(prose == over_limit.replace("<hr />", "<hr>"), "{name} reader");
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{name} reader"
+        );
 
         let response = wiki
             .client
@@ -4488,12 +4488,9 @@ async fn large_pages_respect_write_limits_and_legacy_pages_remain_readable() -> 
                 false,
             )
             .await?;
-        assert_eq!(response.status(), StatusCode::OK, "{name} export");
-        assert!(
-            response
-                .text()
-                .await?
-                .contains(&over_limit.replace("<hr />", "<hr>")),
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
             "{name} export"
         );
     }
@@ -4537,7 +4534,7 @@ async fn large_pages_rest_uses_legacy_fragment_sanitizing() -> Result {
 }
 
 #[tokio::test]
-async fn mirror_reader_surfaces_show_a_notice_for_unstable_stored_html() -> Result {
+async fn reader_surfaces_reject_unstable_stored_html_except_markdown_export() -> Result {
     let wiki = Wiki::new(true).await?;
     let token = wiki.token().await?;
     let page = wiki
@@ -4554,16 +4551,11 @@ async fn mirror_reader_surfaces_show_a_notice_for_unstable_stored_html() -> Resu
         Err(oxshelf_core::DomainError::Html(_))
     ));
 
-    let notice = "Page content could not be sanitized for display.";
     let path = wiki.path(&page);
     let response = wiki
         .request(Method::GET, &path, None, Some(SESSION), false)
         .await?;
-    assert_eq!(response.status(), StatusCode::OK);
-    let props = crate::inertia_test::parse_props(&response.text().await?).ok_or("missing page props")?;
-    let html = props["screen"]["html"].as_str().ok_or("missing page HTML")?;
-    assert!(html.contains(notice), "{html}");
-    assert!(!html.contains("Old source"));
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
     let response = wiki
         .client
@@ -4571,13 +4563,11 @@ async fn mirror_reader_surfaces_show_a_notice_for_unstable_stored_html() -> Resu
         .header("authorization", token)
         .send()
         .await?;
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let data: Value = response.json().await?;
-    let html = data["html"].as_str().ok_or("missing REST HTML")?;
-    assert!(html.contains(notice), "{html}");
-    assert!(!html.contains("Old source"));
+    assert_eq!(data["error"]["validation"]["request"][0], "Invalid HTML content");
 
-    for format in ["html", "markdown", "plaintext"] {
+    for format in ["html", "plaintext"] {
         let response = wiki
             .request(
                 Method::GET,
@@ -4587,11 +4577,22 @@ async fn mirror_reader_surfaces_show_a_notice_for_unstable_stored_html() -> Resu
                 false,
             )
             .await?;
-        assert_eq!(response.status(), StatusCode::OK, "{format}");
-        let body = response.text().await?;
-        assert!(body.contains(notice), "{format}: {body}");
-        assert!(!body.contains("Old source"), "{format}: {body}");
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY, "{format}");
     }
+
+    let response = wiki
+        .request(
+            Method::GET,
+            &format!("{path}/export/markdown"),
+            None,
+            Some(SESSION),
+            false,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let markdown = response.text().await?;
+    assert!(markdown.starts_with("# Old notes\n\n"));
+    assert!(markdown.ends_with("Old source"));
     Ok(())
 }
 
@@ -6324,7 +6325,10 @@ async fn markdown_mirror_rejects_an_oversized_table_then_exports_a_smaller_table
         .ok_or("missing mirrored page")?;
     let page = wiki.repo.page(row.key.id).await?.ok_or("missing mirrored page")?;
     assert!(
-        oxshelf_core::entities::ContentOptions::prepare_for_read(&page.html)? == page.html,
+        oxshelf_core::entities::ContentOptions::default()
+            .prepare(&page.html)?
+            .1
+            == page.html,
         "mirrored HTML changed on read"
     );
     let response = wiki

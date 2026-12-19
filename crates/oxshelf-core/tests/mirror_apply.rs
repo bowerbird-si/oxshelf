@@ -16,7 +16,7 @@ use oxshelf_core::{
     mirror::apply::{Error as MirrorError, Options, detach, run},
     models::{EntityKey, EntityType},
     permissions::{EntityPermissionRule, PermissionsUpdater},
-    references::{ReferenceStore, ReferenceUpdater},
+    references::{PageIncludeParser, ReferenceStore, ReferenceUpdater},
     repository::Repository,
     revisions::PageInput,
     schema,
@@ -299,7 +299,20 @@ async fn reference_rewrite_can_grow_a_stored_page_past_the_sanitizer_limit() -> 
     assert_eq!(stored.html.len(), LIMIT - 4 + new_href.len() - href.len());
     assert!(stored.html.len() > LIMIT);
     assert_eq!(stored.revision_count, 2);
-    assert!(ContentOptions::prepare_for_read(&stored.html)? == stored.html);
+    let parser = PageIncludeParser::new(&repo, &actor);
+    let is_resource_limit = |error| {
+        matches!(
+            error,
+            DomainError::Html(laravel_rust_purifier::PurifierError::ResourceLimit)
+        )
+    };
+    assert!(
+        ContentOptions::default()
+            .prepare(&stored.html)
+            .is_err_and(is_resource_limit)
+    );
+    assert!(parser.render(&stored).await.is_err_and(is_resource_limit));
+    assert!(parser.render_api(&stored).await? == stored.html);
     Ok(())
 }
 

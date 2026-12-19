@@ -178,16 +178,11 @@ The folder becomes one book, so every relative link between its files can resolv
   rounds found faults in how the parts were joined, the last two after the design had been tightened. Package
   issue [#58](https://github.com/bowerbird-si/oxshelf/issues/58) tracks it, with the requirements those rounds
   produced, for its own design and review.
-- Writes and reads enter the sanitizer separately. Saving goes through `ContentOptions::prepare`; displaying,
-  exporting and comparing go through `ContentOptions::sanitize_for_read` and `prepare_for_read`, which never
-  write. A stored page can still be over the limits when it is read: link rewrites after a rename store
-  without a size check, as in 0.3, and the serialization the purifier measures can be longer than the stored
-  bytes. `prepare_for_read` (the page view, page includes, exports, headings and the knowledge graph) then
-  sanitizes the page in parts with the splitter 0.3 uses for large include sources: the text stays in order,
-  but a block split between two parts loses its formatting after the split. If that fails too, it returns the
-  notice "Page content could not be sanitized for display." 0.3 showed an error on these paths.
-  `sanitize_for_read` (the editor, the revision list) refuses the page, as 0.3 does. Tests pin each case;
-  package issue [#61](https://github.com/bowerbird-si/oxshelf/issues/61) tracks it.
+- A stored page can exceed the sanitizer limits after a link rewrite, or when the purifier's transport
+  serialization is longer than the stored bytes. Page views, includes, headings, the knowledge graph and
+  HTML and plaintext exports return the sanitizer error, as in 0.3.2. REST page reads retry resource-limit
+  errors by purifying the source in fragments. Markdown export uses the stored Markdown or converts the stored
+  HTML directly. Package issue [#61](https://github.com/bowerbird-si/oxshelf/issues/61) tracks these cases.
 - Pages are stored as 0.3.1 stores them, with one exception: the line-feed fix below.
 - Transport and ordinary spelling. Pages with a checkbox, a diagram or a `data-oxshelf-` attribute are
   sanitized in transport mode, which writes void elements without a slash (`<br>`); other pages get the

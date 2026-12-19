@@ -190,29 +190,6 @@ impl ContentOptions {
         }
     }
 
-    /// Sanitizes stored page HTML for display. Oversized pages use the legacy fragment reader,
-    /// with a visible notice if the sanitizer still refuses the content.
-    ///
-    /// ~~~
-    /// use oxshelf_core::entities::ContentOptions;
-    /// assert_eq!(ContentOptions::prepare_for_read("<p>Notes</p>")?, "<p>Notes</p>");
-    /// # Ok::<(), oxshelf_core::DomainError>(())
-    /// ~~~
-    pub fn prepare_for_read(input: &str) -> DomainResult<String> {
-        use laravel_rust_purifier::PurifierError::{ResourceLimit, UnstableFragment};
-
-        let clean = match Self::sanitize_for_read(input) {
-            Err(DomainError::Html(ResourceLimit)) => crate::references::purify_large_source(input),
-            result => result,
-        };
-        match clean {
-            Err(DomainError::Html(ResourceLimit | UnstableFragment)) => {
-                Ok("<p>Page content could not be sanitized for display.</p>".into())
-            }
-            result => result,
-        }
-    }
-
     /// Sanitizes HTML for display, returning any sanitizer error to the caller.
     ///
     /// ~~~
@@ -3093,7 +3070,7 @@ mod tests {
     fn single_call_keeps_its_input_transport_serialization() -> DomainResult<()> {
         let (_, stored) = ContentOptions::default().prepare("<p data-oxshelf-note='draft'>A<br>B</p>")?;
         assert_eq!(stored, "<p>A<br>B</p>");
-        let read = ContentOptions::prepare_for_read(&stored)?;
+        let read = ContentOptions::default().prepare(&stored)?.1;
         assert_eq!(read, "<p>A<br />B</p>");
         assert_eq!(
             dom_query::Document::fragment(stored.as_str()).html_root().text(),
@@ -3108,7 +3085,7 @@ mod tests {
                 format!("<p>{}<br />Notes</p>", marker.replace("&#45;", "-"))
             );
             assert_eq!(
-                ContentOptions::prepare_for_read(&stored)?,
+                ContentOptions::default().prepare(&stored)?.1,
                 stored.replace("<br />", "<br>")
             );
         }
@@ -3116,7 +3093,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_reader_preserves_text_when_transport_exceeds_the_byte_limit() -> DomainResult<()> {
+    fn reader_rejects_transport_that_exceeds_the_byte_limit() -> DomainResult<()> {
         let head = "<pre>data&#45;oxshelf-note\u{a0}\u{a0}\u{a0}";
         let page = format!("{head}{}</pre>", "a".repeat(PURIFIER_BYTES - head.len() - 6));
         assert_eq!(page.len(), PURIFIER_BYTES);
@@ -3124,19 +3101,11 @@ mod tests {
         assert_eq!(stored.len(), 1_048_572);
         assert!(stored == page.replace("&#45;", "-"));
         assert!(matches!(
-            ContentOptions::sanitize_for_read(&stored),
+            ContentOptions::default().prepare(&stored),
             Err(DomainError::Html(
                 laravel_rust_purifier::PurifierError::ResourceLimit
             ))
         ));
-
-        let read = ContentOptions::prepare_for_read(&stored)?;
-        let text = |html: &str| dom_query::Document::fragment(html).html_root().text();
-        assert!(text(&read) == text(&stored));
-        let (_, tail) = read
-            .split_once("</pre>")
-            .ok_or(DomainError::Invalid("missing preformatted fragment"))?;
-        assert!(!tail.is_empty() && tail.bytes().all(|byte| byte == b'a'));
         Ok(())
     }
 
@@ -3147,7 +3116,7 @@ mod tests {
                 for count in 1..=5 {
                     let page = format!("{marker}<{tag}>{}Notes</{tag}>", "\n".repeat(count));
                     let (_, stored) = ContentOptions::default().prepare(&page)?;
-                    assert_eq!(ContentOptions::prepare_for_read(&stored)?, stored);
+                    assert_eq!(ContentOptions::default().prepare(&stored)?.1, stored);
                     let text = |html: &str| dom_query::Document::fragment(html).html_root().text();
                     assert_eq!(text(&stored), text(&page), "{page:?}");
                 }
@@ -3159,7 +3128,7 @@ mod tests {
     #[test]
     fn legacy_checkbox_page_with_one_pre_line_feed_keeps_its_reader_tree() -> DomainResult<()> {
         let stored = "<input type=\"checkbox\" disabled=\"disabled\"><pre>\nNotes</pre>";
-        let read = ContentOptions::prepare_for_read(stored)?;
+        let read = ContentOptions::default().prepare(stored)?.1;
         assert_eq!(
             dom_query::Document::fragment(read.as_str())
                 .select("pre")
@@ -3174,7 +3143,7 @@ mod tests {
     #[test]
     fn legacy_checkbox_pages_keep_the_remaining_pre_line_feeds() -> DomainResult<()> {
         let stored = "<input type=\"checkbox\" disabled=\"disabled\"><pre>\n\n\nNotes</pre>";
-        assert_eq!(ContentOptions::prepare_for_read(stored)?, stored);
+        assert_eq!(ContentOptions::default().prepare(stored)?.1, stored);
         Ok(())
     }
 
@@ -3194,7 +3163,7 @@ mod tests {
     }
 
     #[test]
-    fn purifier_write_and_legacy_read_at_the_byte_limit() -> DomainResult<()> {
+    fn purifier_write_and_read_enforce_the_byte_limit() -> DomainResult<()> {
         let paragraph = format!("<p>{}</p>", "x".repeat(PURIFIER_BYTES / 2 - 7));
         let at_limit = paragraph.repeat(2);
         let beyond_limit = format!("{paragraph}{}x</p>", paragraph.trim_end_matches("</p>"));
@@ -3207,13 +3176,14 @@ mod tests {
                 laravel_rust_purifier::PurifierError::ResourceLimit
             ))
         ));
-        assert!(ContentOptions::prepare_for_read(&beyond_limit)? == beyond_limit);
+        // Page views use the same preparation for stored HTML.
+        let (_, stored) = ContentOptions::default().prepare(&at_limit)?;
+        assert!(ContentOptions::default().prepare(&stored)?.1 == stored);
         Ok(())
     }
 
     #[test]
-    fn legacy_read_preserves_initial_line_feeds_over_the_byte_limit() -> DomainResult<()> {
-        // The legacy reader splits between these equal-sized transport blocks.
+    fn reader_rejects_preformatted_content_over_the_byte_limit() {
         let block = |letter: &str| {
             format!(
                 "<input type='checkbox'><pre>\n\n{}</pre>",
@@ -3221,10 +3191,12 @@ mod tests {
             )
         };
         let (first, second) = (block("a"), block("b"));
-        let read = ContentOptions::prepare_for_read(&format!("{first}{second}"))?;
-        assert!(read == format!("{}{}", purify_wiki(&first)?, purify_wiki(&second)?));
-        assert_eq!(read.matches("<pre>\n\n").count(), 2);
-        Ok(())
+        assert!(matches!(
+            ContentOptions::default().prepare(&format!("{first}{second}")),
+            Err(DomainError::Html(
+                laravel_rust_purifier::PurifierError::ResourceLimit
+            ))
+        ));
     }
 
     #[test]
@@ -3257,7 +3229,7 @@ mod tests {
     }
 
     #[test]
-    fn purifier_write_and_legacy_read_at_the_node_limit() -> DomainResult<()> {
+    fn purifier_write_and_read_enforce_the_node_limit() -> DomainResult<()> {
         // The purifier's 8,192-node arena includes the document, context and
         // fragment root, so 4,094 paragraphs plus one rule fill it exactly.
         let at_limit = format!("{}<hr />", "<p>Note</p>".repeat(4_094));
@@ -3269,7 +3241,9 @@ mod tests {
                 laravel_rust_purifier::PurifierError::ResourceLimit
             ))
         ));
-        assert!(ContentOptions::prepare_for_read(&beyond_limit)? == beyond_limit);
+        // Page views use the same preparation for stored HTML.
+        let (_, stored) = ContentOptions::default().prepare(&at_limit)?;
+        assert!(ContentOptions::default().prepare(&stored)?.1 == stored);
         Ok(())
     }
 

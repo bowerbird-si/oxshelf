@@ -569,7 +569,7 @@ fn page_markdown(name: &str, markdown: &str, html: &str) -> DomainResult<String>
     let body = if php_truthy(markdown) {
         markdown.to_owned()
     } else {
-        html_to_markdown(&ContentOptions::prepare_for_read(html)?)?
+        html_to_markdown(html)?
     };
     Ok(format!("# {name}\n\n{body}"))
 }

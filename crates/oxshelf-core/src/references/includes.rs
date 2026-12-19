@@ -86,15 +86,21 @@ impl<'a> PageIncludeParser<'a> {
     ///
     /// For example, an imported page over the purifier limit renders in purified fragments.
     pub async fn render_api(&self, page: &Page) -> DomainResult<String> {
-        self.render(page).await
+        match self.render(page).await {
+            Err(DomainError::Html(laravel_rust_purifier::PurifierError::ResourceLimit)) => {
+                purify_large_source(&page.html)
+            }
+            result => result,
+        }
     }
 
     /// Expands up to three levels, then sanitizes the assembled page.
     /// Missing, forbidden, draft and cyclic targets are indistinguishable.
     /// If expansion exceeds the byte limit, returns the sanitized source without expansion.
-    /// If the purified source exceeds the expansion byte limit, returns it without expansion.
+    /// An oversized source is returned purified, without attempting expansion.
     pub async fn render(&self, page: &Page) -> DomainResult<String> {
-        let html = ContentOptions::prepare_for_read(&page.html)?;
+        let options = ContentOptions::default();
+        let (_, html) = options.prepare(&page.html)?;
         if html.len() > MAX_INCLUDED_BYTES {
             return Ok(html);
         }
@@ -117,7 +123,7 @@ impl<'a> PageIncludeParser<'a> {
                     Some(target)
                         if !target.draft && target.html.len() <= MAX_INCLUDED_BYTES - cache_bytes =>
                     {
-                        let clean = ContentOptions::prepare_for_read(&target.html)?;
+                        let (_, clean) = options.prepare(&target.html)?;
                         if clean.len() <= MAX_INCLUDED_BYTES - cache_bytes {
                             cache_bytes += clean.len();
                             Some(clean)
@@ -140,13 +146,11 @@ impl<'a> PageIncludeParser<'a> {
         let Ok(repaired) = repair_ids(&rendered, MAX_INCLUDED_BYTES) else {
             return Ok(bounded_fallback(&html));
         };
-        match ContentOptions::sanitize_for_read(&repaired) {
-            Ok(clean) if clean.len() <= MAX_INCLUDED_BYTES => Ok(clean),
-            Ok(_)
-            | Err(DomainError::Html(
-                laravel_rust_purifier::PurifierError::ResourceLimit
-                | laravel_rust_purifier::PurifierError::UnstableFragment,
-            )) => Ok(bounded_fallback(&html)),
+        match options.prepare(&repaired) {
+            Ok((_, clean)) if clean.len() <= MAX_INCLUDED_BYTES => Ok(clean),
+            Ok(_) | Err(DomainError::Html(laravel_rust_purifier::PurifierError::ResourceLimit)) => {
+                Ok(bounded_fallback(&html))
+            }
             Err(error) => Err(error),
         }
     }
@@ -155,13 +159,13 @@ impl<'a> PageIncludeParser<'a> {
 // The upstream purifier limits each fragment. Split an oversized imported
 // source at nearby block endings where possible, and only concatenate purified,
 // balanced fragments. A fragment that still cannot be purified is inert text.
-pub(crate) fn purify_large_source(source: &str) -> DomainResult<String> {
+fn purify_large_source(source: &str) -> DomainResult<String> {
     let source = blank_include_tags(source);
     let mut pending = vec![source.as_ref()];
     let mut html = String::new();
     while let Some(fragment) = pending.pop() {
-        match ContentOptions::sanitize_for_read(fragment) {
-            Ok(clean) => html.push_str(&clean),
+        match ContentOptions::default().prepare(fragment) {
+            Ok((_, clean)) => html.push_str(&clean),
             Err(DomainError::Html(laravel_rust_purifier::PurifierError::ResourceLimit))
                 if fragment.len() > 8192 =>
             {

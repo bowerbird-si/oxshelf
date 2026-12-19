@@ -338,7 +338,7 @@ pub(super) async fn page_prose_for_actor_with_anchors(
         rendered = if markdown {
             oxshelf_core::markdown::markdown_to_html(&marked)?
         } else {
-            ContentOptions::prepare_for_read(&marked)?
+            ContentOptions::default().prepare(&marked)?.1
         };
         if page.html.contains("{{@") {
             let mut projected = page.clone();
