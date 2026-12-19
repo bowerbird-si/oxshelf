@@ -6,6 +6,11 @@
 //! ```
 
 pub mod front_matter;
+pub mod render;
 pub mod scan;
 pub mod slug;
 mod slug_ranges;
+
+fn purify(html: &str) -> crate::DomainResult<String> {
+    crate::entities::purify_wiki(html)
+}
