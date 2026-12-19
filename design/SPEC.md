@@ -557,7 +557,7 @@ ADR 0011 and threat-model items T32–T35 govern M7.
 ### Upgrade rehearsal, fuzzing, and security audit (`M7b`)
 
 - **Sequential PHP BookStack → OxShelf upgrade rehearsal:** End-to-end rehearsal using real PHP `oxshelf-bookstack-oracle:v26.09.3` (`conformance/bookstack/rehearse-upgrade.sh`) plus deterministic CI suite (`crates/oxshelf/tests/m7_upgrade_rehearsal_mysql.rs`) verifying `DB_TABLE_PREFIX`, overlapping IDs across entity types, non-UTC `APP_TIMEZONE`, `local_secure_restricted` images, legacy Laravel `mfa_values` verification + one-way `v1` rewrite, `$2y$` passwords, `access-mcp` one-time seeding, permissions, search, REST API, and MCP OAuth.
-- **Fuzz targets & committed corpora:** Standalone `fuzz/` workspace with 11 libFuzzer targets (`mfa_legacy_envelope`, `search_options`, `page_includes`, `cross_links`, `zip_import_reader`, `http_range_mime`, `listing_query`, `ssr_url_validator`, `group_sync_matching`, `url_mount_confinement`, `svg_sanitizer`), committed seed corpora under `fuzz/corpus/`, and CI replay tests in `crates/oxshelf-core/tests/fuzz_corpora.rs`.
+- **Fuzz targets & committed corpora:** Standalone `fuzz/` workspace with 17 libFuzzer targets (`mfa_legacy_envelope`, `search_options`, `page_includes`, `cross_links`, `zip_import_reader`, `http_range_mime`, `listing_query`, `ssr_url_validator`, `group_sync_matching`, `url_mount_confinement`, `svg_sanitizer`, `doc_roundtrip`, `doc_validate_render`, `wikilinks`, `mirror_front_matter`, `mirror_document`, `wiki_purifier_batches`), committed seed corpora under `fuzz/corpus/`, and CI replay tests in `crates/oxshelf-core/tests/fuzz_corpora.rs`.
 - **Independent security audit:** Read-only Codex `gpt-6.2-astra` (`xhigh`) audit across M0–M7 against `design/threat-model.md` (T1–T35).
 
 ## M8: Packaging, OpenTelemetry, docs, and v1 release (ADR 0012)
@@ -630,9 +630,12 @@ a Git checkout updated on a timer, then the mirror).
   handling have fuzz targets (T40). Pages over the purifier's per-call limits are sanitized in whole
   top-level blocks, and a single oversized table or list in batches of its rows or items, on every read and
   write path: byte-identical to one purifier pass when the HTML parses without repairs, otherwise purifier
-  pieces joined inside purifier start tags and sanitized again until stable (ADR 0017, section 6).
+  pieces joined inside purifier start tags, sanitized again until stable, and accepted only when the joined
+  bytes parse to the tree the pieces describe (ADR 0017, section 6).
 - **Report:** `--dry-run` prints the plan and writes nothing; every run reports created, updated, moved,
-  removed and unchanged entries and every unresolved link; errors exit non-zero (`--json` for machines).
+  removed and unchanged entries and the unresolved links (up to 10,000 of each kind, then a count); exit
+  codes are 0 done, 1 failed with nothing saved, 2 usage error, 3 saved but the report could not be
+  written (`--json` for machines).
   A run plans without the domain lock and applies in one domain transaction, so an unchanged folder never
   blocks writers once the book is claimed (the first run claims it, even for an empty folder) and a failure
   leaves nothing half-done.

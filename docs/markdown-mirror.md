@@ -110,7 +110,7 @@ owner: platform team
 | `status` | The page's workflow status (table below). |
 | `description` | In a chapter's `README.md`: the chapter description. |
 | The identity key (`id`) | The page's stable identity ([below](#renames-and-identity)). |
-| Anything else | Kept in the page's front matter, as JSON. |
+| Anything else | Kept in the page's front matter, as JSON: at most 16 KiB once encoded and eight levels deep, with keys up to 128 bytes and strings up to 4 KiB. |
 
 | `status` value (any case) | Workflow status |
 | --- | --- |
@@ -129,7 +129,8 @@ one, otherwise its path. It also follows these changes and keeps the page, its I
 permissions:
 
 - a file that gains or loses an `id`;
-- a file renamed or moved without changes to its content;
+- a file renamed or moved without changes to its content, unless another file without an `id` has the same
+  content;
 - a `README.md` that appears in or disappears from a deeper folder;
 - a folder renamed with most of its files.
 
@@ -144,7 +145,7 @@ Every link and image in a page is checked against the folder.
 | Link | Becomes |
 | --- | --- |
 | To another Markdown file in the folder | A permanent link to its page (`/link/<id>`), which survives page renames. |
-| To a folder | Its README page or folder page; a first-level folder without a README links to its chapter. |
+| To a folder | Its README page or folder page; a first-level folder without a README links to its chapter. A folder with no Markdown file in it, at any depth, has no page, so the link is reported as `unmirrored`, even with `--files-url`. |
 | To a heading (`other.md#install`, `#install`) | The same heading in the mirrored page. Fragments written the way GitHub generates them land on the heading. |
 | To another file in the folder (`diagram.png`, `schema.json`) | `--files-url` (images: `--images-url`) plus the file's path. |
 | Leaving the folder (`../other/notes.md`) | The base URL joined with the link, when the result stays on the base URL's site. |
@@ -156,7 +157,7 @@ by its alt text. Nothing points at the wrong page. The report lists each one, wi
 | Kind | Meaning |
 | --- | --- |
 | `missing` | The target does not exist. |
-| `unmirrored` | A file that is not a page (or an image pointing at a page), and no base URL was given. |
+| `unmirrored` | A file that is not a page (or an image pointing at a page), and no base URL was given; or a folder without Markdown files. |
 | `outside` | The link leaves the folder, and no base URL takes it. |
 | `root-relative` | The link starts with `/`; the mirror cannot know what it is relative to. |
 | `skipped` | The target is a symbolic link, hidden, or has a name that is not valid UTF-8. |
@@ -236,15 +237,18 @@ so the editor opens them as HTML pages.
 ## The report
 
 Every run prints what it created, updated, moved, removed and left unchanged, how many links it rewrote,
-every unresolved link and every warning. `--json` prints the same as JSON for scripts.
+and its unresolved links and warnings: up to 10,000 of each, then a count of the rest. `--json` prints the
+same as JSON for scripts.
 
-| Exit code | Meaning |
-| --- | --- |
-| 0 | Success, with or without unresolved links. |
-| 1 | A file, database or I/O error. Nothing was written. |
-| 2 | A usage error: unknown book, bad option, a different `--id-key`. |
+| Exit code | Meaning | What to do |
+| --- | --- | --- |
+| 0 | Done: applied, unchanged, previewed or detached. Unresolved links do not change the code. | Read the report for unresolved links. |
+| 1 | The run failed: a file, database or I/O error, a refused page, or a preview that could not be written. Nothing was saved. | Fix what the message names, then run again. |
+| 2 | A usage error: unknown book, bad option, a different `--id-key`. Nothing was saved. | Correct the command. |
+| 3 | The run finished and its changes are saved, but the report could not be written. | Find out why the output failed, for example a full disk or a closed pipe. The book is current; the next run reports what changed since. |
 
-A run is one database transaction. It either applies completely or not at all.
+A run is one database transaction. It either applies completely or not at all. Exit code 3 is the only
+failure that follows saved changes.
 
 ## Keep the book current with a timer
 
@@ -268,6 +272,7 @@ WorkingDirectory=/srv/oxshelf
 Environment=OXSHELF_DATA_DIR=/srv/oxshelf
 ExecStart=/usr/bin/git -C /srv/docs/handbook-repo fetch --quiet origin main
 ExecStart=/usr/bin/git -C /srv/docs/handbook-repo reset --hard --quiet FETCH_HEAD
+ExecStart=/usr/bin/git -C /srv/docs/handbook-repo clean -ffdx --quiet
 ExecStart=/usr/local/bin/oxshelf mirror:markdown /srv/docs/handbook-repo/docs --book=handbook --files-url=https://git.example.com/acme/handbook/blob/main/docs/ --json
 NoNewPrivileges=true
 PrivateTmp=true
@@ -298,11 +303,16 @@ journalctl -u oxshelf-mirror-handbook.service -n 50
 
 How it works:
 
-- The `ExecStart` lines run in order. If one fails, the rest do not run, and the book keeps its last good
-  state.
-- `fetch` and `reset --hard` make the checkout match the remote branch exactly, also after the branch was
-  rewritten or rewound. Use it only for a clone nobody works in: the reset discards local commits and
-  changes without asking.
+- The `ExecStart` lines run in order, and a line that fails stops the rest. The book changes only when the
+  mirror line saves a run: exit code 0, or 3 when only the report could not be written.
+- `fetch`, `reset --hard` and `clean -ffdx` make the checkout match the remote branch exactly, also after
+  the branch was rewritten or rewound. The clean step is needed because the mirror publishes every Markdown
+  file in the folder, tracked or not: it removes untracked and ignored files, including nested
+  repositories. Use this recipe only for a clone that serves the mirror alone: it discards local commits,
+  changes and files without asking.
+- Runs find the book by its slug. Renaming a mirrored book changes its slug, so later runs no longer reach
+  it: it keeps its pages and its claim, and stays read-only until you detach it. An empty book that takes
+  over the old slug is claimed by the next run.
 - A run over an unchanged checkout writes nothing, so a short interval costs only the read.
 - The JSON report lands in the journal. Watch it for unresolved links and for the restricted-removal
   refusal.
@@ -318,12 +328,21 @@ How it works:
 | One Markdown file | 2 MiB |
 | All Markdown together | 256 MiB |
 | Front matter | 64 KiB |
+| Other front matter keys, stored as JSON | 16 KiB encoded, 8 levels, 128-byte keys, 4 KiB strings |
 | Relative path | 1,024 bytes |
 | Folder depth | 17 levels |
 | Generated HTML per page | 2 MiB |
 | Unresolved links and warnings listed in the report | 10,000, then a count |
 
 Exceeding a limit stops the run before it writes anything.
+
+The sanitizer can also refuse a page. The run then stops with exit code 1, saves nothing, and names the
+file with one of two reasons:
+
+- part of the page is too large or too deeply nested to sanitize, even after splitting: split long
+  tables, lists or raw HTML blocks into smaller ones;
+- the page's raw HTML is too malformed to sanitize reliably: close any unclosed tags and fix misnested
+  ones.
 
 Large pages work but open slowly. In the test suite, a 1 MB file with 267 tables and 5,733 table rows
 becomes 1.2 MB of HTML, and Chromium needs about 1.6 seconds after the server's response to lay it out.

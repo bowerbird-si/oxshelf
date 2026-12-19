@@ -18,9 +18,10 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
   with sub-pages, YAML front matter sets names, tags, workflow status and front matter, and relative links
   and GitHub-style heading anchors resolve to the mirrored pages. A page keeps its ID, and so its comments
   and permissions, when its file is renamed or moved and either has an `id` in its front matter or is
-  otherwise unchanged; a chapter keeps its ID when its folder is renamed with most of its files. A run over
-  unchanged files writes nothing; every run reports what changed and every link it could not resolve, and
-  applies in one transaction or not at all. `--dry-run` previews a run, `mirror:detach` makes the book
+  otherwise unchanged and no other file without an `id` has the same content; a chapter keeps its ID when its folder is renamed with most of its files. A run over
+  unchanged files writes nothing; every run reports what changed and the links it could not resolve,
+  applies in one transaction or not at all, and exits with 3 when it saved its changes but could not write
+  its report. `--dry-run` previews a run, `mirror:detach` makes the book
   editable again. Mirrored pages and chapters are read-only in the web UI, the REST API (HTTP 409) and the
   MCP server. See [Markdown folder mirror](docs/markdown-mirror.md).
 - Added the `oxshelf_mirrors` and `oxshelf_mirror_entries` tables (additive migration
@@ -32,7 +33,9 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 - Pages over the HTML sanitizer’s per-call limits (1 MiB, 8,192 nodes) now publish, read and export. They
   are sanitized in batches of whole blocks, and a single table or list over the limits is split into its
-  rows or items. Pages within the limits are sanitized exactly as before.
+  rows or items. Pages within the limits are sanitized exactly as before. A page whose HTML needed repairs
+  is stored only when the joined batches parse to the same structure as their sanitized parts; otherwise
+  the save is refused.
 
 ### Migration from 0.3
 

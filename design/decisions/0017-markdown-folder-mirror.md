@@ -177,14 +177,22 @@ The folder becomes one book, so every relative link between its files can resolv
   - when html5ever has to repair the input (an unknown tag the author never closes, a table without
     `<tbody>`), the output cannot equal one pass by construction, because html5ever and the purifier repair
     markup differently. Then every piece is complete purifier output, purified inside the same chain of
-    parent elements whose start tags the purifier produced, IDs stay unique, and the assembled page is
-    sanitized again in batches until the bytes no longer change (at most three more passes, otherwise the
-    page is refused).
-  Refusing repaired input instead was tried and rejected: ordinary Markdown trips it (a placeholder written
-  as `<name>` in a list item), and the reader, which sanitizes stored pages again, could then refuse a page
-  it had accepted. A further check of the assembled page, parsed whole, against the purifier's allowlist
-  was considered: `laravel-rust-purifier` 0.3 keeps its effective element, attribute and scheme rules
-  private, and a hand-copied list would drift, so it is not done.
+    parent elements whose start tags the purifier produced; IDs stay unique; the assembled page is
+    sanitized again in batches until the bytes no longer change (at most three more passes); and the
+    assembled bytes, parsed once in the reader's context, must give the same tree as the accepted pieces
+    under their wrappers: the same elements and namespaces, the same attributes with the same decoded
+    values, the same text, in the same order. A page that fails either check is refused, and the error
+    names the file.
+  The tree comparison proves that joining the pieces changes nothing a browser builds from them: no node
+  moves to another parent, changes namespace or gains an attribute. It does not prove that the page as a
+  whole is inside the purifier's policy. That rests on every piece being purifier output; a whole-page check
+  needs a validate-only entry point, which `laravel-rust-purifier` 0.3 does not offer (its element,
+  attribute and scheme rules are private, and a hand-copied list would drift). It costs one more parse of
+  the page, only for pages that were both repaired and split.
+  Two alternatives were rejected. Refusing all repaired input: ordinary Markdown trips it (a placeholder
+  written as `<name>` in a list item). A byte round trip (parse the page whole, serialize it, compare):
+  it refuses harmless spelling differences, and a structural version of it accepts a repair the first
+  parse made.
 - Mirrored pages are stored as HTML pages: the page's `markdown` column stays empty, so every read path sees
   the same rewritten links and heading IDs. Consequences, documented in the guide:
   - REST and MCP page reads return the HTML and an empty `markdown` field;
@@ -279,7 +287,8 @@ segment is percent-decoded once.
 ### 9a. Permissions on mirrored content
 
 Operators restrict parts of a mirrored book by setting entity permissions on mirrored chapters and pages.
-The mirror never reads or writes entity permissions, and it must never let a restriction lapse silently:
+The mirror never writes entity permissions, and reads them only to learn whether an item it would remove
+has its own. It must never let a restriction lapse silently:
 
 - Updates, moves and renames keep the page's or chapter's ID, so its own permissions stay. A file moved to
   another folder takes the permissions of its new place, like a page moved in the web UI; that follows the
@@ -301,17 +310,22 @@ The mirror never reads or writes entity permissions, and it must never let a res
   pages, cycles included. Any file error stops the run here, listing every error found, with exit 1.
 - `--dry-run` prints the plan and writes nothing.
 - Applying happens in one domain transaction: under the lock the mirror reads the live state again (the
-  claim included) and plans again if it differs from the state the first plan was built on; new pages are inserted as drafts so every page has an ID, links are resolved to those IDs,
-  content is published (one revision per new page), placement is updated, removed files go to the recycle
+  claim included) and plans again if it differs from the state the first plan was built on. The book is
+  looked up by its slug again: if it was renamed after the first plan and an empty book took over the
+  slug, the run plans for that book and claims it, as a run started after the rename would. A renamed
+  mirrored book is out of reach of later runs; it keeps its pages and its claim until detached. Then new pages are inserted as drafts so every page has an ID,
+  links are resolved to those IDs, content is published (one revision per new page), placement is updated, removed files go to the recycle
   bin (children moved first, empty chapters last), references are refreshed for every page whose outgoing
   links changed once all targets are published, and the transaction commits. An empty plan commits
   nothing. Any failure rolls the whole run back and exits 1: there is no partial state.
 - The domain lock serialises runs, `mirror:detach`, book deletion and every other write. A large first run
   holds it for its duration; the guide says to schedule first runs of large folders when writers are quiet.
 - The report, as text or `--json`, lists pages and chapters created, updated, moved, removed and unchanged;
-  links rewritten to pages and to files URLs; every unresolved link (file, link as written, kind); and
-  warnings (skipped entries, unknown status values, dropped queries). Exit codes: 0 success (with or
-  without unresolved links), 1 file, database or I/O error, 2 usage error.
+  links rewritten to pages and to files URLs; unresolved links (file, link as written, kind) and warnings
+  (skipped entries, unknown status values, dropped queries), up to 10,000 of each with a count of the
+  rest. The report is written after the commit. Exit codes: 0 done (with or without unresolved links),
+  1 failed with nothing saved (file, database or I/O error, refused page, unwritable preview), 2 usage
+  error, 3 saved but the report could not be written; the message for 3 says the changes were saved.
 
 ### 11. Schema
 

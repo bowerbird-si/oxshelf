@@ -396,7 +396,7 @@ This document describes the security boundaries, threats, and mitigations for `o
 - **Risk:**
   - Crafted inputs reaching OxShelf's custom parsers (legacy Laravel MFA envelopes, search queries, `{{@id}}` page includes, cross-links, ZIP import archives, HTTP `Range`/MIME headers, REST listing queries, SSR URL allowlist patterns, IdP group-sync strings, and URL/redirect confinement helpers) could trigger panics, quadratic backtracking, or unbounded allocations.
 - **Mitigation:**
-  - All 11 untrusted parser boundaries (including PDF SVG sanitization in `svg_sanitizer`) have dedicated `libfuzzer-sys` fuzz targets in `fuzz/fuzz_targets/` with committed valid, boundary, and adversarial seed corpora in `fuzz/corpus/` replayed in CI (`crates/oxshelf-core/tests/fuzz_corpora.rs`), combined with `#![forbid(unsafe_code)]` and `clippy::unwrap_used`/`expect_used = "deny"`.
+  - All 17 untrusted parser boundaries (including PDF SVG sanitization in `svg_sanitizer`) have dedicated `libfuzzer-sys` fuzz targets in `fuzz/fuzz_targets/` with committed valid, boundary, and adversarial seed corpora in `fuzz/corpus/` replayed in CI (`crates/oxshelf-core/tests/fuzz_corpora.rs`), combined with `#![forbid(unsafe_code)]` and `clippy::unwrap_used`/`expect_used = "deny"`.
 
 ### T36. Embedded runtime asset extraction tampering and path escape (M8)
 
@@ -521,8 +521,10 @@ This document describes the security boundaries, threats, and mitigations for `o
     purifier's ID alphabet. Input that html5ever parses without repairs comes out byte-identical to one
     purifier pass, IDs included. Input it repairs comes out as complete purifier pieces joined only inside
     purifier-produced start tags, with IDs unique across the page, and is sanitized again in batches until
-    the bytes stop changing (at most three more passes, otherwise refused). A whole-page check against the
-    purifier's allowlist is not possible without copying its private policy (ADR 0017, section 6).
+    the bytes stop changing (at most three more passes); it is then accepted only when the joined bytes,
+    parsed once in the reader's context, give the same tree as the accepted pieces, and refused otherwise.
+    Whether the whole page is inside the purifier's policy is not checked separately: the purifier has no
+    validate-only entry point yet, and copying its private policy would drift (ADR 0017, section 6).
   - Fragments resolve only against IDs that survive purification, so no link points at an anchor the
     stored page lacks.
   - Identity keys are namespaced (`id:`, `path:`, `chapter:`, `folder:`), duplicates fail the run, exact
