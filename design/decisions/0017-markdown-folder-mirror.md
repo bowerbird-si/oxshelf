@@ -297,7 +297,8 @@ list, a fresh install):
 - `oxshelf_mirrors`: `id`, `book_id` (unique), `id_key`, timestamps.
 - `oxshelf_mirror_entries`: `mirror_id`, `identity_hash` (SHA-256 of the identity, 64 hex characters,
   exact-byte collation), `identity` (text), `entity_type`, `entity_id`, `source_path` (text), `source_url`
-  (text, nullable), `source_hash` (64 hex characters), timestamps. Primary key `(mirror_id, identity_hash)`,
+  (text, nullable), `source_hash` (64 lowercase hex characters; null for chapters and generated folder pages,
+  which have no file of their own), timestamps. Primary key `(mirror_id, identity_hash)`,
   which fits MySQL's index budget; unique `(entity_type, entity_id)`; cascade delete with the mirror.
 
 `oxshelf migrate-db` recognises sources from before and after this batch, copies both tables and verifies
