@@ -452,8 +452,8 @@ BookStack has no such feature. Without the new keys, GitHub sign-in behaves exac
     method `sign_in_code`. MFA applies.
   - It exists only in GitHub-only mode: otherwise the route answers `404` and the command refuses. It skips the
     organization check.
-  - Startup in GitHub-only mode refuses a BookStack-seeded `admin@admin.com` that still accepts the default
-    password `password`.
+  - Startup in GitHub-only mode refuses BookStack's seeded administrator account while it still accepts
+    BookStack's default password.
 
 ### LDAP and SAML2 (`M5c`)
 

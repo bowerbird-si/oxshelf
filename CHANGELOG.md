@@ -23,8 +23,8 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
   - `AUTH_AUTO_INITIATE=true` then sends `/login` straight to GitHub.
   - `oxshelf:sign-in-code` gives an operator a one-time, 15-minute code for `/login/code` when GitHub
     can't be used.
-  - The mode refuses to start while BookStack's seeded `admin@admin.com` still accepts its default
-    password.
+  - The mode refuses to start while BookStack's seeded administrator account still accepts its
+    default password.
 
 ## [0.3.1] - 2026-12-18
 

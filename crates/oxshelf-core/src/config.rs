@@ -565,11 +565,11 @@ impl OxShelfConfig {
         if social.github_login_only() {
             if auth_method != AuthMethod::Standard {
                 return Err(ConfigError::Invalid(
-                    "GITHUB_LOGIN_ONLY requires AUTH_METHOD=standard",
+                    "GITHUB_LOGIN_ONLY (requires AUTH_METHOD=standard)",
                 ));
             }
             if app_key.is_none() {
-                return Err(ConfigError::Invalid("APP_KEY is required for GITHUB_LOGIN_ONLY"));
+                return Err(ConfigError::Invalid("GITHUB_LOGIN_ONLY (requires APP_KEY)"));
             }
         }
         let otel = OtelConfig::parse(get)?;

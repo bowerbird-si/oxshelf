@@ -1076,7 +1076,7 @@ impl SocialConfig {
         let github_active = drivers[SocialDriver::Github as usize].active;
         if !github_allowed_orgs.is_empty() && !github_active {
             return Err(ConfigError::Invalid(
-                "GITHUB_ALLOWED_ORGS requires an active GitHub driver",
+                "GITHUB_ALLOWED_ORGS (requires the GitHub driver)",
             ));
         }
         if github_login_only
@@ -1086,7 +1086,7 @@ impl SocialConfig {
                     .any(|d| d.active && d.driver != SocialDriver::Github))
         {
             return Err(ConfigError::Invalid(
-                "GITHUB_LOGIN_ONLY requires GitHub as the only active social driver",
+                "GITHUB_LOGIN_ONLY (requires GitHub as the only social driver)",
             ));
         }
 

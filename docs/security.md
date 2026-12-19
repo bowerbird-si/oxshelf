@@ -52,7 +52,7 @@ See the [Security policy](../SECURITY.md) for private vulnerability reporting an
 
 - **`O_NOFOLLOW` confinement:** Static assets, icons, `.blade.html` views, translation catalogs, local uploads, and `themes/<APP_THEME>/` open files descriptor-relatively with `O_NOFOLLOW` on Unix and reject symlinks across platforms.
 - **Private `0700` runtime staging:** Embedded runtime assets extract into a freshly created process-private `0700` directory with `0600` files, rejecting traversal paths, non-regular entries, and exceeding entry-count (`4096`) or total-size (`32 MiB`) caps.
-- **Parser fuzzing:** All 14 untrusted parser boundaries (`doc_validate_render`, `doc_roundtrip`, `wikilinks`, `mfa_legacy_envelope`, `search_options`, `page_includes`, `cross_links`, `zip_import_reader`, `http_range_mime`, `listing_query`, `ssr_url_validator`, `group_sync_matching`, `url_mount_confinement`, `svg_sanitizer`) have libFuzzer targets and committed corpora replayed in CI.
+- **Parser fuzzing:** All 17 untrusted parser boundaries (`doc_validate_render`, `doc_roundtrip`, `wikilinks`, `mfa_legacy_envelope`, `search_options`, `page_includes`, `cross_links`, `zip_import_reader`, `http_range_mime`, `listing_query`, `ssr_url_validator`, `group_sync_matching`, `url_mount_confinement`, `svg_sanitizer`, `github_membership`, `github_emails`, `sign_in_code`) have libFuzzer targets and committed corpora replayed in CI.
 
 ## Operator responsibilities
 

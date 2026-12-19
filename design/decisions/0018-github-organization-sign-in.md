@@ -201,8 +201,8 @@ With `GITHUB_LOGIN_ONLY=true`:
 - **Passwords become inert.** Passwords already on accounts stay in the database, but no route accepts a
   password for sign-in. Turning the mode off makes them usable again.
 - **No default credentials.** A fresh OxShelf install seeds its administrator with an unusable placeholder
-  password (`!`). A database migrated from BookStack may still hold BookStack's seeded `admin@admin.com`
-  with its well-known default password, `password`. That password is inert in this mode, but turning the
+  password (`!`). A database migrated from BookStack may still hold BookStack's seeded administrator
+  account with its well-known default address and password. That password is inert in this mode, but turning the
   mode off would make it live. So in GitHub-only mode, startup checks that account. When it still accepts
   the default password, OxShelf refuses to start and names the fixes: `bookstack:create-admin --initial`,
   which takes over the seeded account, or deleting the account.

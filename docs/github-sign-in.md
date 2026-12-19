@@ -61,11 +61,14 @@ curl -s https://api.github.com/orgs/acme-docs | grep '"id"'
 OxShelf refuses to start when one of these is wrong:
 
 - an organization name isn't a valid GitHub name, or an ID isn't a positive integer;
-- `GITHUB_ALLOWED_ORGS` is set but empty, or set while GitHub sign-in isn't configured;
+- `GITHUB_ALLOWED_ORGS` is set but empty, has more than 10 entries, or is set while GitHub sign-in isn't
+  configured;
+- `GITHUB_ORG_RECHECK_MINUTES` is outside 5 to 10080;
 - `GITHUB_LOGIN_ONLY=true` without `AUTH_METHOD=standard`, without GitHub sign-in, with another social
   driver configured, or without `APP_KEY`.
 
-The [Configuration](configuration.md#socialite-10-built-in-drivers) page lists every key.
+[Troubleshooting](troubleshooting.md#github-sign-in-startup-errors) shows the exact messages. The
+[Configuration](configuration.md#socialite-10-built-in-drivers) page lists every key.
 
 ## Recipe: a members-only reader
 
@@ -121,8 +124,8 @@ account:
 From then on you sign in with GitHub. Members who sign in later get accounts with the default role, and
 you give them other roles under "Users".
 
-**A database migrated from BookStack** may still hold BookStack's seeded `admin@admin.com` account with
-its well-known default password. In GitHub-only mode that password can't be used, but turning the mode off
+**A database migrated from BookStack** may still hold BookStack's seeded administrator account,
+with its well-known default address and password. In GitHub-only mode that password can't be used, but turning the mode off
 would make it work again. So OxShelf refuses to start in GitHub-only mode while that account still accepts
 the default password. Run `oxshelf bookstack:create-admin --initial` to take the account over with your
 own details, or delete it.
@@ -200,6 +203,8 @@ have runs out like this:
   `GITHUB_ORG_RECHECK_MINUTES` after its membership check (default 480), whichever comes first.
   `SESSION_LIFETIME` alone isn't enough: it restarts with every request, so an active session would never
   end by itself.
+- **A session from before the list was set** had no membership check. In GitHub-only mode it ends at its
+  next request. Otherwise OxShelf can't tell it from a password session, and it lasts until it goes idle.
 - **API tokens and MCP connections** aren't sessions. They keep working until you remove them.
 
 To cut access off at once, remove the person from the organization, then do one of these in OxShelf:
@@ -213,10 +218,11 @@ When GitHub is the only sign-in and GitHub itself is the problem (a lost app sec
 setting, an outage), an operator with shell access gets in with a one-time code:
 
 ```shellscript
-oxshelf oxshelf:sign-in-code --email=jane@example.test
+oxshelf oxshelf:sign-in-code --id=7
 ```
 
-The command prints a code and the page to enter it on, `<APP_URL>/login/code`:
+It takes the account's ID, as here, or its address with `--email=<email>`. It prints a code and the page to
+enter it on, `<APP_URL>/login/code`:
 
 - **It works once, within 15 minutes.** It's long, because it carries a full cryptographic signature:
   paste it, don't type it.

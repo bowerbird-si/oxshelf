@@ -14,6 +14,9 @@ Diagnose and fix real OxShelf startup errors, database and collation mismatches,
 | `MigrationError::Locked` | Another process holds the migration advisory lock | Run `oxshelf migrate` once before starting replicas |
 | `target has an interrupted import` | A previous `oxshelf migrate-db` copy died mid-run | Run `oxshelf migrate-db --to=<url> --abort-cleanup` before retrying |
 | `ConfigError::Invalid("LDAP_START_TLS")` | Unencrypted `ldap://` (`false`) or `StartTLS` on `ldaps://` (`true`) | Leave `LDAP_START_TLS` unset (or `true` for `ldap://`, `false` for `ldaps://`) |
+| `ConfigError::Invalid("GITHUB_ALLOWED_ORGS")` | An entry isn't `<name>:<id>`, a name or ID is malformed, the list is empty, or it has more than 10 entries | Write each organization as `name:id`, comma-separated; see [GitHub sign-in](github-sign-in.md#configure-oxshelf) |
+| `invalid GITHUB_LOGIN_ONLY (requires …)` / `invalid GITHUB_ALLOWED_ORGS (requires the GitHub driver)` | GitHub-only mode or an organization list without the setup it needs | Set what the message names: `AUTH_METHOD=standard`, `APP_KEY`, the GitHub app keys, and no other social driver |
+| GitHub-only mode refuses BookStack's default credentials | A migrated BookStack database still has its seeded administrator with the default password | Run `oxshelf bookstack:create-admin --initial`, or delete that account |
 | `mfa_values` warning / `unreadable_rows > 0` | `APP_KEY` missing or differs from BookStack's `APP_KEY` | Copy BookStack's exact `APP_KEY`, or reset affected users with `bookstack:reset-mfa` |
 | `ApiAuthError::CookieGetOnly` (`403`) | Session cookie sent alongside `Authorization: Token` on a non-`GET` `/api/*` call | Drop session cookies from API token requests |
 | `theme-migrate --preflight` exits `1` | `.blade.php`, `functions.php`, PHP lang files, symlinks, or invalid manifest | Convert views to `.blade.html`, JSON catalogs, and `oxshelf-theme.json` |
@@ -130,6 +133,18 @@ Diagnose and fix real OxShelf startup errors, database and collation mismatches,
 - **Symptom:** A webhook shows an error in `webhooks.last_error` or `bookstack:refresh-avatar` fails to reach a private/intranet host.
 - **Cause:** `SsrUrlValidator` blocks private, loopback, link-local, and CGNAT IP addresses by default even when `ALLOWED_SSR_HOSTS=*`.
 - **Fix:** Add an explicit non-wildcard host or IP entry to `ALLOWED_SSR_HOSTS` (or opt in explicitly with `OXSHELF_ALLOW_INTERNAL_SSR=true` if your threat model permits internal server-side requests).
+
+## GitHub sign-in startup errors
+
+- **Symptom:** Startup fails with `invalid GITHUB_ALLOWED_ORGS`, `invalid GITHUB_ORG_RECHECK_MINUTES`, `invalid GITHUB_ALLOWED_ORGS (requires the GitHub driver)`, or `invalid GITHUB_LOGIN_ONLY (requires …)`.
+- **Cause:** The organization list is malformed or empty, the re-check interval is outside 5 to 10080 minutes, or GitHub-only mode lacks `AUTH_METHOD=standard`, `APP_KEY`, the GitHub driver, or has another social driver configured.
+- **Fix:** Follow [GitHub sign-in](github-sign-in.md#configure-oxshelf). Each list entry is `<name>:<id>`; get the ID from `https://api.github.com/orgs/<name>`.
+
+## GitHub-only mode refuses BookStack's default credentials
+
+- **Symptom:** `oxshelf serve` exits naming `bookstack:create-admin --initial` while `GITHUB_LOGIN_ONLY=true`.
+- **Cause:** A database migrated from BookStack still has BookStack's seeded administrator account with its well-known default password. The password is unusable in GitHub-only mode, but would work again if the mode were turned off.
+- **Fix:** Run `oxshelf bookstack:create-admin --initial` to take the account over with your own details, or delete the account, then start OxShelf again.
 
 ## Next steps
 

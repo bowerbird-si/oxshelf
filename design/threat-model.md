@@ -480,7 +480,7 @@ This document describes the security boundaries, threats, and mitigations for `o
       checked increment in one transaction. The code therefore works once, even from two sessions at once,
       and the user's other sessions end. MFA still applies.
     - The route and the command exist only in GitHub-only mode. The code carries the full 256-bit tag, and the form is throttled.
-  - **Default credentials:** GitHub-only mode refuses to start while BookStack's seeded `admin@admin.com` still accepts `password`, so turning the mode off later can't revive a known credential.
+  - **Default credentials:** GitHub-only mode refuses to start while BookStack's seeded administrator account still accepts BookStack's default password, so turning the mode off later can't revive a known credential.
   - **Fuzzing:** the membership, email and sign-in-code parsers have fuzz targets.
 
 ## 4. Residual risks and non-goals (M8 / v1 release scope)
