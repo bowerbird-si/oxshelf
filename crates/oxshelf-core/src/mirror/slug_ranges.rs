@@ -1,5 +1,5 @@
 // Generated from the github-slugger 2.0.0 filter by testing each Unicode scalar.
-// The upstream license is reproduced in slug.rs.
+// The upstream copyright and permission notice are in NOTICE.
 pub(super) const KEPT: &[(u32, u32)] = &[
     (0x20, 0x20),
     (0x2d, 0x2d),
