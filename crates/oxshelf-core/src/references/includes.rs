@@ -1,8 +1,5 @@
 use crate::{
-    DomainError, DomainResult,
-    auth::UserContext,
-    entities::{ContentOptions, purify_wiki_for_legacy_read},
-    models::Page,
+    DomainError, DomainResult, auth::UserContext, entities::ContentOptions, models::Page,
     repository::Repository,
 };
 use dom_query::{Document, NodeRef, SerializableNodeRef};
@@ -89,12 +86,7 @@ impl<'a> PageIncludeParser<'a> {
     ///
     /// For example, a legacy block that exceeds the purifier limit renders as escaped text.
     pub async fn render_api(&self, page: &Page) -> DomainResult<String> {
-        match self.render(page).await {
-            Err(DomainError::Html(laravel_rust_purifier::PurifierError::ResourceLimit)) => {
-                purify_wiki_for_legacy_read(&blank_include_tags(&page.html))
-            }
-            result => result,
-        }
+        self.render(page).await
     }
 
     /// Expands up to three levels, then sanitizes the assembled page.
@@ -103,7 +95,7 @@ impl<'a> PageIncludeParser<'a> {
     /// If the purified source exceeds the expansion byte limit, returns it without expansion.
     pub async fn render(&self, page: &Page) -> DomainResult<String> {
         let options = ContentOptions::default();
-        let (_, html) = options.prepare(&page.html)?;
+        let html = ContentOptions::prepare_for_read(&page.html)?;
         if html.len() > MAX_INCLUDED_BYTES {
             return Ok(html);
         }
@@ -126,7 +118,7 @@ impl<'a> PageIncludeParser<'a> {
                     Some(target)
                         if !target.draft && target.html.len() <= MAX_INCLUDED_BYTES - cache_bytes =>
                     {
-                        let (_, clean) = options.prepare(&target.html)?;
+                        let clean = ContentOptions::prepare_for_read(&target.html)?;
                         if clean.len() <= MAX_INCLUDED_BYTES - cache_bytes {
                             cache_bytes += clean.len();
                             Some(clean)
@@ -151,9 +143,11 @@ impl<'a> PageIncludeParser<'a> {
         };
         match options.prepare(&repaired) {
             Ok((_, clean)) if clean.len() <= MAX_INCLUDED_BYTES => Ok(clean),
-            Ok(_) | Err(DomainError::Html(laravel_rust_purifier::PurifierError::ResourceLimit)) => {
-                Ok(bounded_fallback(&html))
-            }
+            Ok(_)
+            | Err(DomainError::Html(
+                laravel_rust_purifier::PurifierError::ResourceLimit
+                | laravel_rust_purifier::PurifierError::UnstableFragment,
+            )) => Ok(bounded_fallback(&html)),
             Err(error) => Err(error),
         }
     }

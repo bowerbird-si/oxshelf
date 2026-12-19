@@ -188,6 +188,30 @@ impl ContentOptions {
         }
     }
 
+    /// Sanitizes stored page HTML for display, with a visible fallback for refused content.
+    ///
+    /// ~~~
+    /// use oxshelf_core::entities::ContentOptions;
+    /// assert_eq!(ContentOptions::prepare_for_read("<p>Notes</p>")?, "<p>Notes</p>");
+    /// # Ok::<(), oxshelf_core::DomainError>(())
+    /// ~~~
+    pub fn prepare_for_read(input: &str) -> DomainResult<String> {
+        use laravel_rust_purifier::PurifierError::{ResourceLimit, UnstableFragment};
+
+        let clean = match purify_wiki(input) {
+            Err(DomainError::Html(ResourceLimit)) => {
+                purify_wiki_for_legacy_read(&crate::references::blank_include_tags(input))
+            }
+            result => result,
+        };
+        match clean {
+            Err(DomainError::Html(ResourceLimit | UnstableFragment)) => {
+                Ok("<p>Page content could not be sanitized for display.</p>".into())
+            }
+            result => result,
+        }
+    }
+
     /// Sanitizes HTML and extracts textual content without interpreting markup as executable code.
     pub fn prepare(self, input: &str) -> DomainResult<(String, String)> {
         let html = if self.filtering {
@@ -212,7 +236,7 @@ pub(crate) fn parse_wiki_source(input: &str) -> (dom_query::Document, bool) {
 
 // Legacy REST reads can contain individual blocks that cannot be sanitized.
 // Keep those blocks as inert text and sanitize the rest of the page normally.
-pub(crate) fn purify_wiki_for_legacy_read(input: &str) -> DomainResult<String> {
+fn purify_wiki_for_legacy_read(input: &str) -> DomainResult<String> {
     purify_wiki_with_fallback(input, true)
 }
 
@@ -284,9 +308,14 @@ fn purify_wiki_pass(
         document.html_root(),
         &mut Vec::new(),
         escape_oversized,
+        !unrepaired,
         &mut clean,
     )?;
-    Ok((unique_wiki_ids(output.html), !unrepaired))
+    let html = unique_wiki_ids(output.html);
+    if let Some(tree) = output.tree {
+        tree.verify(&html)?;
+    }
+    Ok((html, !unrepaired))
 }
 
 pub(crate) fn wiki_parses_without_repairs(input: &str) -> bool {
@@ -318,16 +347,29 @@ struct WikiBlock<'a> {
 struct PurifiedWiki {
     start_tags: Vec<String>,
     html: String,
+    tree: Option<wiki_fragment::ExpectedTree>,
 }
 
 impl PurifiedWiki {
-    fn append(&mut self, start_tags: Vec<String>, html: &str) -> DomainResult<()> {
+    fn append(
+        &mut self,
+        start_tags: Vec<String>,
+        html: &str,
+        tree: Option<wiki_fragment::ExpectedTree>,
+    ) -> DomainResult<()> {
         if self.start_tags.is_empty() {
             self.start_tags = start_tags;
         } else if self.start_tags != start_tags {
             return Err(laravel_rust_purifier::PurifierError::ResourceLimit.into());
         }
         self.html.push_str(html);
+        if let Some(tree) = tree {
+            if let Some(current) = &mut self.tree {
+                current.graft(tree);
+            } else {
+                self.tree = Some(tree);
+            }
+        }
         Ok(())
     }
 }
@@ -336,6 +378,7 @@ fn purify_wiki_children(
     parent: dom_query::NodeRef<'_>,
     chain: &mut Vec<WikiShell>,
     escape_oversized: bool,
+    compare_tree: bool,
     purify: &mut impl FnMut(&str) -> DomainResult<String>,
 ) -> DomainResult<PurifiedWiki> {
     // Leave room for HTML parser scaffolding and for expansion during the
@@ -352,7 +395,7 @@ fn purify_wiki_children(
             .ok_or(laravel_rust_purifier::PurifierError::ResourceLimit)?;
         let block_nodes = 1 + node.descendants_it().take(PURIFIER_NODES).count();
         if !batch.is_empty() && (bytes + html.len() > BATCH_BYTES || nodes + block_nodes > BATCH_NODES) {
-            append_purified_blocks(&batch, chain, escape_oversized, purify, &mut output)?;
+            append_purified_blocks(&batch, chain, escape_oversized, compare_tree, purify, &mut output)?;
             batch.clear();
             (bytes, nodes) = (0, 0);
         }
@@ -361,7 +404,7 @@ fn purify_wiki_children(
         batch.push(WikiBlock { node, html });
     }
     if !batch.is_empty() {
-        append_purified_blocks(&batch, chain, escape_oversized, purify, &mut output)?;
+        append_purified_blocks(&batch, chain, escape_oversized, compare_tree, purify, &mut output)?;
     }
     Ok(output)
 }
@@ -370,6 +413,7 @@ fn append_purified_blocks(
     blocks: &[WikiBlock<'_>],
     chain: &mut Vec<WikiShell>,
     escape_oversized: bool,
+    compare_tree: bool,
     purify: &mut impl FnMut(&str) -> DomainResult<String>,
     output: &mut PurifiedWiki,
 ) -> DomainResult<()> {
@@ -395,36 +439,38 @@ fn append_purified_blocks(
     }
     match purify(&input) {
         Ok(clean) => {
-            let clean = if protect_bom {
+            let serialized = if protect_bom {
                 clean.strip_prefix(' ').ok_or(PurifierError::UnstableFragment)?
             } else {
                 &clean
             };
-            let (start_tags, body) = purified_wiki_context(clean, chain)?;
-            output.append(start_tags, body)?;
+            let doc = compare_tree.then(|| wiki_fragment::reader_fragment(&clean));
+            let (start_tags, body) = purified_wiki_context(serialized, chain, doc.as_ref())?;
+            let tree = doc
+                .as_ref()
+                .map(|doc| wiki_fragment::ExpectedTree::piece(doc, chain, protect_bom));
+            output.append(start_tags, body, tree)?;
         }
         // The purifier also has token, depth and output limits; DOM node and
         // byte counts cannot predict every refusal. Retry at block boundaries.
         Err(DomainError::Html(PurifierError::ResourceLimit)) if blocks.len() > 1 => {
             drop(input);
             let (left, right) = blocks.split_at(blocks.len() / 2);
-            append_purified_blocks(left, chain, escape_oversized, purify, output)?;
-            append_purified_blocks(right, chain, escape_oversized, purify, output)?;
+            append_purified_blocks(left, chain, escape_oversized, compare_tree, purify, output)?;
+            append_purified_blocks(right, chain, escape_oversized, compare_tree, purify, output)?;
         }
         Err(DomainError::Html(PurifierError::ResourceLimit)) => {
             drop(input);
             let block = &blocks[0];
-            match split_wiki_element(block, chain, purify) {
-                Ok(clean) => output.append(clean.start_tags, &clean.html)?,
+            match split_wiki_element(block, chain, compare_tree, purify) {
+                Ok(clean) => output.append(clean.start_tags, &clean.html, clean.tree)?,
                 Err(_) if escape_oversized => {
-                    for ch in block.html.chars() {
-                        match ch {
-                            '&' => output.html.push_str("&amp;"),
-                            '<' => output.html.push_str("&lt;"),
-                            '>' => output.html.push_str("&gt;"),
-                            _ => output.html.push(ch),
-                        }
-                    }
+                    let escaped = escape_wiki_text(&block.html);
+                    let tree = compare_tree.then(|| {
+                        let doc = wiki_fragment::reader_fragment(&escaped);
+                        wiki_fragment::ExpectedTree::piece(&doc, chain, false)
+                    });
+                    output.append(Vec::new(), &escaped, tree)?;
                 }
                 Err(error) => return Err(error),
             }
@@ -439,6 +485,7 @@ fn append_purified_blocks(
 fn split_wiki_element(
     block: &WikiBlock<'_>,
     chain: &mut Vec<WikiShell>,
+    compare_tree: bool,
     purify: &mut impl FnMut(&str) -> DomainResult<String>,
 ) -> DomainResult<PurifiedWiki> {
     use laravel_rust_purifier::PurifierError::ResourceLimit;
@@ -459,22 +506,48 @@ fn split_wiki_element(
         start,
         end,
     });
-    let result = purify_wiki_children(block.node, chain, false, purify);
+    let result = purify_wiki_children(block.node, chain, false, compare_tree, purify);
     let shell = chain.pop().ok_or(ResourceLimit)?;
     let mut clean = result?;
     let start = clean.start_tags.pop().ok_or(ResourceLimit)?;
     clean.html.insert_str(0, &start);
     clean.html.push_str(&shell.end);
+    if let Some(tree) = &mut clean.tree {
+        tree.close_shell();
+    }
     Ok(clean)
 }
 
-fn purified_wiki_context<'a>(mut html: &'a str, chain: &[WikiShell]) -> DomainResult<(Vec<String>, &'a str)> {
+fn escape_wiki_text(html: &str) -> String {
+    let mut escaped = String::new();
+    for ch in html.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+fn purified_wiki_context<'a>(
+    mut html: &'a str,
+    chain: &[WikiShell],
+    doc: Option<&dom_query::Document>,
+) -> DomainResult<(Vec<String>, &'a str)> {
     use laravel_rust_purifier::PurifierError::ResourceLimit;
 
     if chain.is_empty() {
         return Ok((Vec::new(), html));
     }
-    let doc = dom_query::Document::fragment(html);
+    let parsed;
+    let doc = if let Some(doc) = doc {
+        doc
+    } else {
+        parsed = dom_query::Document::fragment(html);
+        &parsed
+    };
     let mut parent = doc.html_root();
     let mut start_tags = Vec::with_capacity(chain.len());
     for shell in chain {
@@ -3390,6 +3463,7 @@ mod tests {
         let single = single_wiki_pass(input)?;
         let split = purify_wiki_with_test_limit(input, nodes)?;
         assert_eq!(purify_wiki_with_test_limit(&split, nodes)?, split);
+        assert_eq!(ContentOptions::prepare_for_read(&split)?, split);
         assert!(
             wiki_tag_names(&split).is_subset(&wiki_tag_names(&single)),
             "{input} yielded {split}; single pass yielded {single}"
@@ -3597,6 +3671,65 @@ mod tests {
     }
 
     #[test]
+    fn purifier_refuses_a_repaired_join_that_changes_the_tree() {
+        let input = "<p>First</p></aside><p>Second</p>";
+        assert!(!wiki_parses_without_repairs(input));
+        let result = purify_wiki_with(input, false, &mut |html, transport| {
+            use laravel_rust_purifier::PurifierError::ResourceLimit;
+
+            if dom_query::Document::fragment(html)
+                .html_root()
+                .descendants_it()
+                .count()
+                > 2
+            {
+                return Err(ResourceLimit.into());
+            }
+            let clean = purify_wiki_batch(html, transport)?;
+            if clean == "<p>First</p>" {
+                // In isolation the parser closes the cell and table at EOF.
+                // In the join the next piece becomes a child of the open cell.
+                return Ok("<table><tbody><tr><td>First".into());
+            }
+            Ok(clean)
+        });
+        assert!(matches!(
+            result,
+            Err(DomainError::Html(
+                laravel_rust_purifier::PurifierError::UnstableFragment
+            ))
+        ));
+    }
+
+    #[test]
+    fn repaired_placeholder_lists_remain_readable_after_batching() -> DomainResult<()> {
+        let corpus = include_str!("../../../fuzz/corpus/wiki_purifier_batches/unclosed-list-tag.html");
+        assert_repaired_wiki_batches(corpus, 6)?;
+
+        let html = format!("<ul>{}</ul>", "<li>Run with <job> and <host></li>".repeat(4_300));
+        assert!(!wiki_parses_without_repairs(&html));
+        let clean = purify_wiki(&html)?;
+        assert_eq!(clean.matches("<li>Run with  and </li>").count(), 4_300);
+        assert_eq!(ContentOptions::prepare_for_read(&clean)?, clean);
+        Ok(())
+    }
+
+    #[test]
+    fn repaired_batch_tree_includes_restored_controls_and_unique_ids() -> DomainResult<()> {
+        let input = concat!(
+            "<div id='section'><p>Checkbox <input type='checkbox' checked></p>",
+            "<div drawio-diagram='drawing &amp; label'></div><p id='shared'>One</p>",
+            "<p id='shared'>Two</p><!-- note -->text</aside> after</div>"
+        );
+        assert_repaired_wiki_batches(input, 6)?;
+        let clean = purify_wiki_with_test_limit(input, 6)?;
+        assert!(clean.contains(r#"type="checkbox" checked="checked" disabled="disabled""#));
+        assert!(clean.contains(r#"drawio-diagram="drawing &amp; label""#));
+        assert_eq!(clean.matches(r#"id="shared""#).count(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn purifier_batches_a_large_table_with_an_implied_body() -> DomainResult<()> {
         let html = format!("<table>{}</table>", "<tr><td>Cell</td></tr>".repeat(3_000));
         assert!(!wiki_fragment::parse(&html, true).1);
@@ -3609,7 +3742,7 @@ mod tests {
         let clean = purify_wiki(&html)?;
         assert!(clean.starts_with("<table><tbody>"));
         assert_eq!(clean.matches("<td>Cell</td>").count(), 3_000);
-        assert_eq!(purify_wiki(&clean)?, clean);
+        assert_eq!(ContentOptions::prepare_for_read(&clean)?, clean);
         Ok(())
     }
 
@@ -3638,7 +3771,7 @@ mod tests {
         for tag in ["<job>", "<n>", "<id>"] {
             assert!(!clean.contains(tag));
         }
-        assert_eq!(purify_wiki(&clean)?, clean);
+        assert_eq!(ContentOptions::prepare_for_read(&clean)?, clean);
         Ok(())
     }
 

@@ -4532,6 +4532,65 @@ async fn large_pages_rest_escapes_only_the_oversized_block() -> Result {
 }
 
 #[tokio::test]
+async fn mirror_reader_surfaces_show_a_notice_for_unstable_stored_html() -> Result {
+    let wiki = Wiki::new(true).await?;
+    let token = wiki.token().await?;
+    let page = wiki
+        .page("Old notes", "wysiwyg", "<p>Placeholder</p>", None)
+        .await?;
+    let stored = format!("<!-- notes -->{}<p>Old source</p>", "\u{feff}".repeat(5));
+    oxshelf_core::db::query("UPDATE wave3_entity_page_data SET html=? WHERE page_id=?")
+        .bind(&stored)
+        .bind(page.entity.key.id)
+        .execute(&wiki.pool)
+        .await?;
+    assert!(matches!(
+        oxshelf_core::entities::ContentOptions::default().prepare(&stored),
+        Err(oxshelf_core::DomainError::Html(_))
+    ));
+
+    let notice = "Page content could not be sanitized for display.";
+    let path = wiki.path(&page);
+    let response = wiki
+        .request(Method::GET, &path, None, Some(SESSION), false)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let props = crate::inertia_test::parse_props(&response.text().await?).ok_or("missing page props")?;
+    let html = props["screen"]["html"].as_str().ok_or("missing page HTML")?;
+    assert!(html.contains(notice), "{html}");
+    assert!(!html.contains("Old source"));
+
+    let response = wiki
+        .client
+        .get(format!("{}/api/pages/{}", wiki.base, page.entity.key.id))
+        .header("authorization", token)
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let data: Value = response.json().await?;
+    let html = data["html"].as_str().ok_or("missing REST HTML")?;
+    assert!(html.contains(notice), "{html}");
+    assert!(!html.contains("Old source"));
+
+    for format in ["html", "markdown", "plaintext"] {
+        let response = wiki
+            .request(
+                Method::GET,
+                &format!("{path}/export/{format}"),
+                None,
+                Some(SESSION),
+                false,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK, "{format}");
+        let body = response.text().await?;
+        assert!(body.contains(notice), "{format}: {body}");
+        assert!(!body.contains("Old source"), "{format}: {body}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn tags_only_publish_records_version_for_all_sources() -> Result {
     let wiki = Wiki::new(true).await?;
     for mode in ["html", "blocks", "markdown"] {

@@ -14,7 +14,7 @@ use crate::{
     DomainError, DomainResult,
     auth::UserContext,
     config::OxShelfConfig,
-    entities::{BookContent, BookContents, ChapterContents},
+    entities::{BookContent, BookContents, ChapterContents, ContentOptions},
     markdown::html_to_markdown,
     media::{ImageService, MediaStorage},
     models::{Book, Entity, EntityKey, EntityType, Page},
@@ -570,7 +570,7 @@ fn page_markdown(name: &str, markdown: &str, html: &str) -> DomainResult<String>
     let body = if php_truthy(markdown) {
         markdown.to_owned()
     } else {
-        html_to_markdown(html)?
+        html_to_markdown(&ContentOptions::prepare_for_read(html)?)?
     };
     Ok(format!("# {name}\n\n{body}"))
 }
