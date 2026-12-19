@@ -922,17 +922,36 @@ async fn mirror(ctx: &Context<'_>, command: &str, args: &Args<'_>, console: &mut
             .await
             .map(Some)
     };
-    match result {
-        Ok(Some(report)) if args.has("json") => {
-            serde_json::to_writer(&mut console.out, &report)?;
-            writeln!(console.out)?;
-        }
-        Ok(Some(report)) => write!(console.out, "{report}")?,
-        Ok(None) => writeln!(console.out, "Mirror detached.")?,
+    let report = match result {
+        Ok(report) => report,
         Err(error) => {
             writeln!(console.err, "{error}")?;
             return Ok(if error.is_usage() { 2 } else { 1 });
         }
+    };
+    let written = match report {
+        Some(report) if args.has("json") => serde_json::to_writer(&mut console.out, &report)
+            .map_err(io::Error::from)
+            .and_then(|()| writeln!(console.out)),
+        Some(report) => write!(console.out, "{report}"),
+        None => writeln!(console.out, "Mirror detached."),
+    }
+    .and_then(|()| console.out.flush());
+    if let Err(error) = written {
+        if args.has("dry-run") {
+            let _ = writeln!(console.err, "The mirror preview could not be written: {error}");
+            return Ok(1);
+        }
+        let status = if command == "mirror:detach" {
+            "The mirror was detached"
+        } else {
+            "The mirror changes were saved"
+        };
+        let _ = writeln!(
+            console.err,
+            "{status}, but the report could not be written: {error}"
+        );
+        return Ok(3);
     }
     Ok(0)
 }
