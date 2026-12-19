@@ -35,10 +35,10 @@ app. Until then GitHub won't confirm anyone's membership, and every sign-in is r
 Then install it on every organization in your list. Use the app's **client ID**, not its numeric app ID,
 for `GITHUB_APP_ID`.
 
-**SAML single sign-on.** If an organization enforces SAML SSO, people need an active SSO session for it on
-GitHub when they sign in to OxShelf, and GitHub asks them to authorize the app for that organization's SSO
-the first time. Without that, GitHub doesn't confirm the membership, and the sign-in is refused with a
-message that names single sign-on as a possible cause.
+**SAML single sign-on.** If an organization enforces SAML SSO, people need an active GitHub SSO session for
+it before they authorize the app, and again whenever they re-authorize it. Without that, GitHub doesn't
+confirm the membership, and the sign-in is refused with a message that names single sign-on as a possible
+cause.
 
 **Find each organization's ID.** The list pins every organization by its numeric ID as well as its name.
 GitHub frees an organization's old name after a rename, and the ID stops someone else's new organization
@@ -55,7 +55,7 @@ curl -s https://api.github.com/orgs/acme-docs | grep '"id"'
 | `GITHUB_ALLOWED_ORGS` | unset | Comma-separated `<name>:<id>` pairs, at most 10: `acme-docs:1000001,acme-labs:1000002`. Names compare ignoring case. |
 | `GITHUB_LOGIN_ONLY` | `false` | GitHub is the only way to sign in. |
 | `GITHUB_ORG_RECHECK_MINUTES` | `480` | With a list, a session ends this many minutes after its membership check, however active it is. 5 to 10080. |
-| `GITHUB_AUTO_REGISTER` | `false` | Creates an account at a member's first sign-in, with the default registration role. |
+| `GITHUB_AUTO_REGISTER` | `false` | Creates an account at a person's first GitHub sign-in (with a list, only a member's), with the default registration role. |
 | `GITHUB_AUTO_CONFIRM_EMAIL` | `false` | Marks the new account's email as confirmed. With a list, the address is always GitHub-verified. |
 | `AUTH_AUTO_INITIATE` | `false` | In GitHub-only mode, `GET /login` goes straight to GitHub. |
 
@@ -154,7 +154,7 @@ whole check), or an answer OxShelf can't read. The person sees one of three mess
 
 Each refusal adds an `auth_login_refused` entry to the audit log, with the GitHub user ID, the GitHub
 username and the reason, and logs a warning. The entry is OxShelf's own; BookStack has no such audit
-type. It appears in the audit log's event filter when an organization list is set. It doesn't trigger
+type: filter the audit log by that event name to see refusals. It doesn't trigger
 webhooks, because anyone with a GitHub account can cause one.
 
 OxShelf uses the GitHub access token only for these requests. It never logs, stores or shows the token.
@@ -167,10 +167,11 @@ OxShelf uses the GitHub access token only for these requests. It never logs, sto
 - **New accounts** are created at first sign-in only when `GITHUB_AUTO_REGISTER=true`. With an
   organization list, that's only for members. Without a list, any GitHub account qualifies, even in
   GitHub-only mode; OxShelf warns at startup about that combination.
-  OxShelf takes the email from GitHub's list of the person's addresses: the one primary address, verified on
-  GitHub. If there isn't exactly one, the sign-in is refused, and the person can fix it on GitHub.
+  With a list, OxShelf takes the email from GitHub's list of the person's addresses: the one primary
+  address, verified on GitHub. If there isn't exactly one, the sign-in is refused, and the person can fix it
+  on GitHub. Without a list, the email is whatever GitHub sign-in returns, as before.
 - **Allowed email domains.** If you restrict registration to certain email domains, the restriction applies
-  to that verified address.
+  to that address.
 - **An email that's already taken** by an account without GitHub connected refuses the sign-in, as before.
   Its owner signs in another way (in GitHub-only mode, with a sign-in code) and connects GitHub.
 - **MFA** works as for every other sign-in. A role that requires MFA asks for it after GitHub.

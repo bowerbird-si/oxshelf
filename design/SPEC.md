@@ -423,7 +423,7 @@ BookStack has no such feature. Without the new keys, GitHub sign-in behaves exac
 - **Registration:**
   - With the list set, the email is the single `primary`, `verified` entry from OxShelf's own
     `GET https://api.github.com/user/emails?per_page=100`, under a 10 s deadline.
-  - It's refused when there is no such entry, more than one primary, exactly 100 entries, a failed request,
+  - It's refused when there is no such entry, more than one primary, 100 or more entries (a full page), a failed request,
     or a driver email that differs.
   - That address counts as verified for `registration-restrict` and `GITHUB_AUTO_CONFIRM_EMAIL`.
   - Matching stays by GitHub user ID; there is no email linking.

@@ -143,7 +143,8 @@ guess the cause. An incomplete search never gives a definitive `not_member`.
   GitHub user if there is one, and the guest user otherwise. This activity type is OxShelf's own, not
   BookStack's. It is audit-only: anyone with a GitHub account can cause one, so it reaches no webhook or
   activity listener, and `ActivityType::all()` (BookStack's catalog, used for webhook events) leaves it
-  out. The audit log's event filter lists it when an organization list is set.
+  out. The audit page's event list includes it when an organization list is set, and the audit log can be
+  filtered by it.
 - It logs one `warn` line with the same fields.
 - It changes nothing else. It doesn't end the person's other sessions or revoke their API tokens, because
   the cause may be a GitHub outage.

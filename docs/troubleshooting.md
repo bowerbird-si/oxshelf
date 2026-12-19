@@ -15,7 +15,7 @@ Diagnose and fix real OxShelf startup errors, database and collation mismatches,
 | `target has an interrupted import` | A previous `oxshelf migrate-db` copy died mid-run | Run `oxshelf migrate-db --to=<url> --abort-cleanup` before retrying |
 | `ConfigError::Invalid("LDAP_START_TLS")` | Unencrypted `ldap://` (`false`) or `StartTLS` on `ldaps://` (`true`) | Leave `LDAP_START_TLS` unset (or `true` for `ldap://`, `false` for `ldaps://`) |
 | `ConfigError::Invalid("GITHUB_ALLOWED_ORGS")` | An entry isn't `<name>:<id>`, a name or ID is malformed, the list is empty, or it has more than 10 entries | Write each organization as `name:id`, comma-separated; see [GitHub sign-in](github-sign-in.md#configure-oxshelf) |
-| `invalid GITHUB_LOGIN_ONLY` / `invalid GITHUB_LOGIN_ONLY (requires …)` / `invalid GITHUB_ALLOWED_ORGS (requires the GitHub driver)` | `GITHUB_LOGIN_ONLY` isn't `true` or `false`, or GitHub-only mode or an organization list lacks the setup it needs | Set what the message names: `AUTH_METHOD=standard`, a valid `APP_KEY`, the GitHub app keys, and no other social driver |
+| `invalid GITHUB_LOGIN_ONLY` / `invalid GITHUB_LOGIN_ONLY (requires …)` / `invalid GITHUB_ALLOWED_ORGS (requires the GitHub driver)` | `GITHUB_LOGIN_ONLY` isn't `true`, `false`, `1` or `0`, or GitHub-only mode or an organization list lacks the setup it needs | Set what the message names: `AUTH_METHOD=standard`, `APP_KEY`, the GitHub app keys, and no other social driver. A malformed `APP_KEY` reports `invalid APP_KEY` on its own |
 | GitHub-only mode refuses BookStack's default credentials | A migrated BookStack database still has its seeded administrator with the default password | Run `oxshelf bookstack:create-admin --initial`, or delete that account |
 | `mfa_values` warning / `unreadable_rows > 0` | `APP_KEY` missing or differs from BookStack's `APP_KEY` | Copy BookStack's exact `APP_KEY`, or reset affected users with `bookstack:reset-mfa` |
 | `ApiAuthError::CookieGetOnly` (`403`) | Session cookie sent alongside `Authorization: Token` on a non-`GET` `/api/*` call | Drop session cookies from API token requests |
@@ -137,7 +137,7 @@ Diagnose and fix real OxShelf startup errors, database and collation mismatches,
 ## GitHub sign-in startup errors
 
 - **Symptom:** Startup fails with `invalid GITHUB_ALLOWED_ORGS`, `invalid GITHUB_ORG_RECHECK_MINUTES`, `invalid GITHUB_LOGIN_ONLY`, `invalid GITHUB_ALLOWED_ORGS (requires the GitHub driver)`, or `invalid GITHUB_LOGIN_ONLY (requires …)`.
-- **Cause:** The organization list is malformed or empty, the re-check interval isn't a whole number from 5 to 10080, `GITHUB_LOGIN_ONLY` isn't `true` or `false`, or GitHub-only mode lacks `AUTH_METHOD=standard`, `APP_KEY`, the GitHub driver, or has another social driver configured.
+- **Cause:** The organization list is malformed or empty, the re-check interval isn't a whole number from 5 to 10080, `GITHUB_LOGIN_ONLY` isn't `true`, `false`, `1` or `0`, or GitHub-only mode lacks `AUTH_METHOD=standard`, `APP_KEY`, the GitHub driver, or has another social driver configured.
 - **Fix:** Follow [GitHub sign-in](github-sign-in.md#configure-oxshelf). Each list entry is `<name>:<id>`; get the ID from `https://api.github.com/orgs/<name>`.
 
 ## GitHub-only mode refuses BookStack's default credentials

@@ -455,7 +455,8 @@ This document describes the security boundaries, threats, and mitigations for `o
     operator reads once, and capped at 10. The name is the only text in the API path. Startup refuses a list
     without an active GitHub driver.
   - **Refusals:** each one flashes a plain message for its reason, records an `auth_login_refused` audit
-    activity and a `warn` log line, and redirects to `/login`. The flashed error stops auto-initiation. The
+    activity and a `warn` log line, and redirects to `/login` (or to "My account" for a signed-in member
+    linking GitHub). The flashed error stops auto-initiation. The
     activity is audit-only, so an outsider can't use refusals to drive outbound webhook traffic.
   - **Registration:** with the list set, it uses only the single primary and verified address from
     OxShelf's own `GET /user/emails?per_page=100`. It refuses on ambiguity, a possible further page, or

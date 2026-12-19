@@ -68,11 +68,13 @@
                             <div role="presentation">@icon(format('auth/{}', php::strval(driver)), { style: 'width: 56px;height: 56px;' })</div>
                             <div>
                                 @if(php::boolval((current_user(context('user')).social_accounts ?? []).contains_strict(driver)))
+                                    @if(!([driver].contains_strict('github') && php::boolval(config(context('config'), 'auth.github_only'))))
                                     <form action="{{ php::echo(url(context('app_url'), format('/login/service/{}/detach', php::strval(driver)))) }}" method="POST">
                                         {!! csrf_field() !!}
                                         <button aria-label="{{ php::echo(trans('settings.users_social_disconnect')) }} - {{ php::echo(driver) }}"
                                                 class="button small outline">{{ php::echo(trans('settings.users_social_disconnect')) }}</button>
                                     </form>
+                                    @endif
                                 @else
                                     <a href="{{ php::echo(url(context('app_url'), format('/login/service/{}', php::strval(driver)))) }}"
                                        aria-label="{{ php::echo(trans('settings.users_social_connect')) }} - {{ php::echo(driver) }}"
