@@ -57,6 +57,7 @@ See the [documentation](docs/index.md) for [getting started](docs/getting-starte
 [block editor and authoring](docs/editor-and-authoring.md),
 [sub-pages and knowledge graph](docs/knowledge-graph.md),
 [hybrid search](docs/hybrid-search.md),
+[Markdown folder mirror](docs/markdown-mirror.md),
 [signed webhooks and watch digests](docs/webhooks-and-digests.md),
 [multi-database and `migrate-db`](docs/multi-database.md),
 [configuration](docs/configuration.md), [CLI and operations](docs/cli-and-operations.md),

@@ -1,0 +1,326 @@
+# Markdown folder mirror
+
+Serve a folder of Markdown files as a read-only book, and keep it current by running one command again.
+
+`oxshelf mirror:markdown` reads a local folder and makes one book match it: pages, chapters, names, tags,
+links between files and heading anchors. The files stay the source of truth. Mirrored pages show where they
+come from and cannot be edited in OxShelf; to change a page, change its file and run the mirror again.
+
+OxShelf runs no Git command and makes no network request for this. A typical setup keeps a Git checkout
+on the server and runs `git pull` and the mirror on a timer ([recipe](#keep-the-book-current-with-a-timer)).
+
+## Mirror a folder for the first time
+
+1. Create an empty book in the web UI and set its permissions. New pages inherit the book's permissions,
+   so restrict the book before the first run, not after it.
+2. Preview the run. `--dry-run` reads and checks everything and writes nothing:
+
+   ```shellscript
+   oxshelf mirror:markdown /srv/docs/handbook --book=handbook --dry-run
+   ```
+
+3. Run it:
+
+   ```shellscript
+   oxshelf mirror:markdown /srv/docs/handbook --book=handbook
+   ```
+
+The first run claims the book. It refuses a book that already holds pages or chapters (published, draft
+or in the recycle bin), or that has a sort rule, so the mirror never takes over content someone wrote.
+
+Run the same command again whenever the folder changes. A run over unchanged files writes nothing: no
+revision, no activity, no index update.
+
+### Options
+
+| Option | Meaning |
+| --- | --- |
+| `<folder>` | The folder to mirror. It becomes the book. |
+| `--book=<slug>` | The target book. It must exist. |
+| `--user=<email>` | The user the writes are attributed to. Default: the first administrator. Normal permission checks apply to this user. |
+| `--id-key=<key>` | The front matter key that holds a page's stable identity. Default `id`. Fixed by the first run; a different key later is a usage error. |
+| `--files-url=<url>` | Base URL for links to files that are not Markdown, and for the "Mirrored from" link. |
+| `--images-url=<url>` | Base URL for images. Defaults to `--files-url`. |
+| `--allow-restricted-removal` | Allow the run to remove chapters or pages that have their own permissions ([details](#permissions)). |
+| `--dry-run` | Plan and report, write nothing. |
+| `--json` | Print the report as JSON. |
+
+Base URLs must be absolute `http` or `https` URLs that end in `/`, without user name, query or fragment.
+
+The command needs a Unix system (Linux, macOS, the BSDs): it reads the folder through directory handles so
+that no symbolic link can lead it outside.
+
+## How the folder becomes a book
+
+One folder is one book, so every relative link between its files can resolve.
+
+| In the folder | In the book |
+| --- | --- |
+| A Markdown file at the top | A page |
+| A first-level subfolder | A chapter |
+| A Markdown file in a first-level subfolder | A page in that chapter |
+| A deeper subfolder | A folder page: its `README.md` when it has one, otherwise a generated page that lists the folder's entries |
+| A Markdown file in a deeper subfolder | A sub-page of that folder page |
+| `README.md` at the top or in a first-level subfolder | A page, placed first |
+| A subfolder with no Markdown file anywhere below it | Nothing; its files stay link targets |
+
+- Pages are files whose name ends in `.md`, in any case. `README.md` is recognised in any case too.
+- Entries whose name starts with `.` (`.git`, `.github`) are ignored. Symbolic links and names that are
+  not valid UTF-8 are skipped and listed in the report.
+- A chapter takes its name from its `README.md` when the folder has one, otherwise from the folder name.
+  Its description is the README's `description` front matter value.
+- Inside each chapter or folder page the order is: README first, then subfolders, then files, each in
+  natural order (`2-setup` before `10-deploy`).
+
+A tree four folders deep becomes chapter → folder page → sub-page → sub-page, well inside OxShelf's
+16-level sub-page limit.
+
+## Front matter
+
+YAML front matter between a first line `---` and a closing `---` or `...` is read and removed from the
+page body.
+
+```markdown
+---
+id: deploy-guide
+title: Deploying the service
+tags: [operations, deploy]
+status: verified
+owner: platform team
+---
+
+# Deploying the service
+
+…
+```
+
+| Key | Effect |
+| --- | --- |
+| `title` | The page name. Without it, a leading level-1 heading is the name; without that, the file name without `.md`. A leading level-1 heading that repeats the name is removed from the body. |
+| `tags` | A list of tag names, or a mapping of tag name to value. At most 50. |
+| `status` | The page's workflow status (table below). |
+| `description` | In a chapter's `README.md`: the chapter description. |
+| The identity key (`id`) | The page's stable identity ([below](#renames-and-identity)). |
+| Anything else | Kept in the page's front matter, as JSON. |
+
+| `status` value (any case) | Workflow status |
+| --- | --- |
+| `verified`, `approved`, `current` | Verified |
+| `in_review`, `in-review`, `in review`, `review` | In review |
+| `outdated`, `stale`, `deprecated` | Outdated |
+| `draft`, `wip` | Draft (a label; the page is still published) |
+
+Any other status value sets no status and appears as a warning in the report. Invalid YAML, a list at the
+top level or a tagged value (`!something`) stops the run and names the file.
+
+## Renames and identity
+
+The mirror recognises a page across runs by its identity: the `id` front matter value when the file has
+one, otherwise its path. It also follows these changes and keeps the page, its ID, its comments and its
+permissions:
+
+- a file that gains or loses an `id`;
+- a file renamed or moved without changes to its content;
+- a `README.md` that appears in or disappears from a deeper folder;
+- a folder renamed with most of its files.
+
+A file without an `id` that is renamed and edited in the same change becomes a new page, and the old page
+goes to the recycle bin. Give an `id` to pages that people link to from outside the book, so their links
+and comments survive any rename.
+
+## Links and anchors
+
+Every link and image in a page is checked against the folder.
+
+| Link | Becomes |
+| --- | --- |
+| To another Markdown file in the folder | A permanent link to its page (`/link/<id>`), which survives page renames. |
+| To a folder | Its README page or folder page; a first-level folder without a README links to its chapter. |
+| To a heading (`other.md#install`, `#install`) | The same heading in the mirrored page. Fragments written the way GitHub generates them land on the heading. |
+| To another file in the folder (`diagram.png`, `schema.json`) | `--files-url` (images: `--images-url`) plus the file's path. |
+| Leaving the folder (`../other/notes.md`) | The base URL joined with the link, when the result stays on the base URL's site. |
+| With a scheme (`https:`, `mailto:`) | Unchanged. |
+
+A link that cannot resolve keeps its text and loses its target; an image that cannot resolve is replaced
+by its alt text. Nothing points at the wrong page. The report lists each one, with its file and kind:
+
+| Kind | Meaning |
+| --- | --- |
+| `missing` | The target does not exist. |
+| `unmirrored` | A file that is not a page (or an image pointing at a page), and no base URL was given. |
+| `outside` | The link leaves the folder, and no base URL takes it. |
+| `root-relative` | The link starts with `/`; the mirror cannot know what it is relative to. |
+| `skipped` | The target is a symbolic link, hidden, or has a name that is not valid UTF-8. |
+| `anchor` | The heading does not exist; the link goes to the top of the page. |
+| `query` | A `?query` on a page link was dropped. |
+| `invalid` | The link could not be parsed safely. |
+
+Page links are built from `APP_URL`, including a path mount. After changing `APP_URL`, run the mirror again
+to rewrite them.
+
+## Diagrams
+
+A fenced `mermaid` block is drawn in the reader, like a diagram written in the Markdown editor:
+
+````markdown
+```mermaid
+sequenceDiagram
+  Client->>API: request
+  API-->>Client: response
+```
+````
+
+Flowcharts, sequence, state, Gantt, ER, timeline and `xychart-beta` diagrams are covered by the browser
+tests.
+
+## Read-only pages
+
+A mirrored page shows "Mirrored from `<path>`" (a link when `--files-url` is set) and no edit, move or
+delete actions. Mirrored chapters lose their edit actions too, and the book offers no new page, new
+chapter or sort.
+
+Writes are refused everywhere with the same message, "This page is mirrored from `<path>` and is
+read-only. Change the file and run the mirror again.":
+
+- in the web UI;
+- in the REST API, with HTTP 409;
+- in the MCP server, as a tool error.
+
+Comments, favourites, watches, permissions, the book's own settings, deleting the whole book, and the
+recycle bin keep working.
+
+### Permissions
+
+Restrict parts of a mirrored book as you would any other: set permissions on a chapter or page. The mirror
+never changes permissions. A page or chapter keeps its ID, and so its permissions, across content
+updates, renames and moves.
+
+Removal is the one case where a restriction could lapse. If a restricted chapter's folder is removed, or
+renamed beyond recognition, and comes back, its new chapter would start without the restriction. So a run
+that would remove a chapter or page with its own permissions stops before writing, names each one, and
+exits 1. Move the restriction first (to the new chapter, or to the book), then run again with
+`--allow-restricted-removal`.
+
+### Removed files
+
+When a file disappears, its page goes to the recycle bin. A page restored from the recycle bin is an
+ordinary, editable page, and the mirror leaves it alone. If the file comes back, the mirror creates a new
+page.
+
+### Stop mirroring
+
+```shellscript
+oxshelf mirror:detach --book=handbook
+```
+
+The book's pages and chapters stay and become ordinary, editable content. Mirrored pages are stored as HTML,
+so the editor opens them as HTML pages.
+
+## The report
+
+Every run prints what it created, updated, moved, removed and left unchanged, how many links it rewrote,
+every unresolved link and every warning. `--json` prints the same as JSON for scripts.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Success, with or without unresolved links. |
+| 1 | A file, database or I/O error. Nothing was written. |
+| 2 | A usage error: unknown book, bad option, a different `--id-key`. |
+
+A run is one database transaction. It either applies completely or not at all.
+
+## Keep the book current with a timer
+
+Goal: pull a Git checkout every ten minutes and mirror it, as an unprivileged service user. OxShelf needs
+read access to the checkout and nothing else; Git credentials, if the repository needs any, belong to Git,
+not to OxShelf.
+
+`/etc/systemd/system/oxshelf-mirror-handbook.service`:
+
+```ini
+[Unit]
+Description=Mirror the handbook into OxShelf
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=oxshelf
+Group=oxshelf
+WorkingDirectory=/srv/oxshelf
+Environment=OXSHELF_DATA_DIR=/srv/oxshelf
+ExecStart=/usr/bin/git -C /srv/docs/handbook-repo pull --ff-only --quiet
+ExecStart=/usr/local/bin/oxshelf mirror:markdown /srv/docs/handbook-repo/docs --book=handbook --files-url=https://git.example.com/acme/handbook/blob/main/docs/ --json
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/srv/oxshelf /srv/docs/handbook-repo
+```
+
+`/etc/systemd/system/oxshelf-mirror-handbook.timer`:
+
+```ini
+[Unit]
+Description=Mirror the handbook every ten minutes
+
+[Timer]
+OnCalendar=*:0/10
+RandomizedDelaySec=30
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+```shellscript
+sudo systemctl daemon-reload
+sudo systemctl enable --now oxshelf-mirror-handbook.timer
+journalctl -u oxshelf-mirror-handbook.service -n 50
+```
+
+How it works:
+
+- The two `ExecStart` lines run in order. If `git pull` fails, the mirror does not run, and the book keeps
+  its last good state.
+- `--ff-only` refuses a pull that would need a merge, so a rewritten branch shows up as a failed unit
+  rather than a surprise.
+- A run over an unchanged checkout writes nothing, so a short interval costs only the read.
+- The JSON report lands in the journal. Watch it for unresolved links and for the restricted-removal
+  refusal.
+- Runs take the same lock as every other write. Schedule the first run of a large folder when few people
+  are editing: it holds the lock until it finishes.
+
+## Limits
+
+| Limit | Value |
+| --- | --- |
+| Entries in the folder (files and folders, including skipped ones) | 50,000 |
+| Markdown files | 10,000 |
+| One Markdown file | 2 MiB |
+| All Markdown together | 256 MiB |
+| Front matter | 64 KiB |
+| Relative path | 1,024 bytes |
+| Folder depth | 17 levels |
+| Generated HTML per page | 2 MiB |
+| Unresolved links and warnings listed in the report | 10,000, then a count |
+
+Exceeding a limit stops the run before it writes anything.
+
+## What is stored
+
+Mirrored pages are stored as HTML pages; the Markdown source stays in the folder. As a result:
+
+- REST and MCP page reads return the HTML, with an empty `markdown` field;
+- the Markdown export converts the HTML back to Markdown, as for any HTML page;
+- ZIP exports carry the HTML;
+- after `mirror:detach`, the editor opens the pages as HTML pages.
+
+The purifier always cleans mirrored pages, whatever the content filtering setting, so raw HTML in a
+Markdown file is held to the same rules as HTML written in the editor. See [Security](security.md).
+
+## Not in this release
+
+- One folder is one book. Links between two separately mirrored folders do not resolve; mirror a
+  documentation tree with several sections as one book, with its sections as chapters.
+- One way only: no sync back to the files, no Git operations, no webhooks.
+- Images and files are linked, not uploaded into OxShelf's media storage.

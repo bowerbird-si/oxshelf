@@ -16,6 +16,7 @@ OxShelf runs as a single executable with embedded views, icons, 53 locales, and 
 | --- | --- |
 | Author pages with the inline Tiptap block editor, CodeMirror Markdown, Mermaid, drawings, and drafts | [Block editor, Markdown, and authoring](editor-and-authoring.md) |
 | Organize nested sub-pages, `[[wikilinks]]`, backlinks, hover previews, local graph, and workflow status | [Sub-pages, wikilinks, and knowledge graph](knowledge-graph.md) |
+| Serve a folder of Markdown files as a read-only book and keep it current with a timer | [Markdown folder mirror](markdown-mirror.md) |
 | Enable optional semantic RRF hybrid search (`pgvector` / Ollama / OpenAI-compatible) and near-duplicate detection | [Hybrid search and near-duplicates](hybrid-search.md) |
 | Sign and rotate outbound webhooks, inspect delivery retries, or schedule hourly/daily watch digests | [Signed webhooks, delivery logs, and watch digests](webhooks-and-digests.md) |
 | Choose between PostgreSQL, SQLite, MySQL, and MariaDB or cut over engines with `oxshelf migrate-db` | [Multi-database engines and `migrate-db`](multi-database.md) |

@@ -8,7 +8,18 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ### Added
 
-- Added the `oxshelf_mirrors` and `oxshelf_mirror_entries` tables for Markdown folder mirrors.
+- **Markdown folder mirror:** `oxshelf mirror:markdown <folder> --book=<slug>` makes a book match a local
+  folder of Markdown files, one way: first-level folders become chapters, deeper folders become folder
+  pages with sub-pages, YAML front matter sets names, tags, workflow status and front matter, and relative
+  links and GitHub-style heading anchors resolve to the mirrored pages. Renames keep page and chapter IDs,
+  and so their comments and permissions. A run over unchanged files writes nothing; every run reports
+  what changed and every link it could not resolve, and applies in one transaction or not at all.
+  `--dry-run` previews a run, `mirror:detach` makes the book editable again. Mirrored pages and chapters
+  are read-only in the web UI, the REST API (HTTP 409) and the MCP server. See
+  [Markdown folder mirror](docs/markdown-mirror.md).
+- Added the `oxshelf_mirrors` and `oxshelf_mirror_entries` tables (additive migration
+  `2026_12_19_000001_create_markdown_mirror_tables`), copied and verified by `oxshelf migrate-db`.
+- Added the `mirror_front_matter` and `mirror_document` fuzz targets with committed corpora.
 
 ### Fixed
 
