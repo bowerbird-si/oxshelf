@@ -22,7 +22,7 @@ use oxshelf_core::{
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-const EXPECTED_TARGETS: [&str; 17] = [
+const EXPECTED_TARGETS: [&str; 19] = [
     "mfa_legacy_envelope",
     "search_options",
     "page_includes",
@@ -40,6 +40,8 @@ const EXPECTED_TARGETS: [&str; 17] = [
     "github_membership",
     "github_emails",
     "sign_in_code",
+    "mirror_front_matter",
+    "mirror_document",
 ];
 
 fn fuzz_root() -> PathBuf {
@@ -438,6 +440,22 @@ fn replay_github_emails_corpus() -> TestResult {
 fn replay_sign_in_code_corpus() -> TestResult {
     for (name, data) in load_corpus("sign_in_code")? {
         assert_eq!(fuzzing::sign_in_code(&data), name == "authenticated", "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn replay_mirror_front_matter_corpus() -> TestResult {
+    for (_name, data) in load_corpus("mirror_front_matter")? {
+        fuzzing::mirror_front_matter(&data);
+    }
+    Ok(())
+}
+
+#[test]
+fn replay_mirror_document_corpus() -> TestResult {
+    for (_name, data) in load_corpus("mirror_document")? {
+        fuzzing::mirror_document(&data);
     }
     Ok(())
 }

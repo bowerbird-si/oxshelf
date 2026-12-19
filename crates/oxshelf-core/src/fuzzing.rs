@@ -836,3 +836,87 @@ pub fn sign_in_code(data: &[u8]) -> bool {
         crate::access::sign_in_code::verify(b"oxshelf fuzz fixture key 0123456", code, 100).is_ok()
     })
 }
+
+/// Exercises metadata splitting, bounded YAML conversion and wiki field validation (T40).
+///
+/// ~~~
+/// oxshelf_core::fuzzing::mirror_front_matter(b"---\nid: guide\n---\n# Guide");
+/// ~~~
+pub fn mirror_front_matter(data: &[u8]) {
+    use crate::mirror::{front_matter, scan::MAX_MARKDOWN_BYTES};
+    if data.len() > MAX_MARKDOWN_BYTES {
+        return;
+    }
+    if let Ok(parsed) = front_matter::parse("guide.md", data, "id") {
+        assert!(crate::knowledge_graph::validate_frontmatter(&parsed.extra).is_ok());
+        assert!(parsed.body.len() <= data.len());
+        assert!(parsed.tags.len() <= 50);
+        if let Some(identity) = parsed.identity {
+            assert!(identity.starts_with("id:"));
+            assert!((4..=203).contains(&identity.len()));
+        }
+    }
+}
+
+/// Exercises metadata, anchors, relative links and wiki purification together (T40).
+///
+/// ~~~
+/// oxshelf_core::fuzzing::mirror_document(b"# Guide\n\n[Topic](topic.md#sample)");
+/// ~~~
+pub fn mirror_document(data: &[u8]) {
+    use crate::mirror::{
+        front_matter,
+        render::{self, Anchors, BaseUrls, LinkReport, Target},
+        scan::{FolderIndex, MAX_HTML_BYTES, MAX_MARKDOWN_BYTES, MarkdownFile},
+    };
+    if data.len() > MAX_MARKDOWN_BYTES {
+        return;
+    }
+    let Ok(parsed) = front_matter::parse("guide.md", data, "id") else {
+        return;
+    };
+    let Ok(page) = render::prepare("guide.md", parsed.body, parsed.title.as_deref()) else {
+        return;
+    };
+    assert!(
+        page.anchors
+            .values()
+            .all(|id| crate::mirror::slug::encode_id(id) == *id)
+    );
+    let mut index = FolderIndex::default();
+    index.markdown.insert(
+        "topic.md".into(),
+        MarkdownFile {
+            bytes: Vec::new(),
+            hash: [0; 32],
+        },
+    );
+    index.markdown.insert(
+        "guide.md".into(),
+        MarkdownFile {
+            bytes: Vec::new(),
+            hash: [0; 32],
+        },
+    );
+    index.files.insert("sample.png".into());
+    let Ok(base) = BaseUrls::new(Some("https://assets.example.test/manual/"), None) else {
+        return;
+    };
+    let anchors = Anchors::from([("sample".into(), "sample".into())]);
+    let resolver = |path: &str| match path {
+        "topic.md" => Some(Target::page("/mount/link/2".into(), &anchors)),
+        "guide.md" => Some(Target::page("/mount/link/1".into(), &page.anchors)),
+        _ => None,
+    };
+    if let Ok(html) = render::rewrite(
+        "guide.md",
+        "",
+        &page,
+        &index,
+        &base,
+        resolver,
+        &mut LinkReport::default(),
+    ) {
+        assert!(html.len() <= MAX_HTML_BYTES);
+    }
+}

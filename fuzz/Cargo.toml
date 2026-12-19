@@ -136,3 +136,17 @@ path = "fuzz_targets/sign_in_code.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "mirror_front_matter"
+path = "fuzz_targets/mirror_front_matter.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mirror_document"
+path = "fuzz_targets/mirror_document.rs"
+test = false
+doc = false
+bench = false
