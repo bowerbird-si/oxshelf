@@ -385,9 +385,22 @@ fn append_purified_blocks(
     for shell in chain.iter().rev() {
         input.push_str(&shell.end);
     }
+    // A literal FEFF at byte zero is consumed by html5ever, including on
+    // the purifier's internal reparses. It can reach byte zero after a
+    // comment or a disallowed element is removed. Protect it with a space
+    // that the wiki policy preserves, then remove only that space.
+    let protect_bom = chain.is_empty() && !output.html.is_empty() && input.contains('\u{feff}');
+    if protect_bom {
+        input.insert(0, ' ');
+    }
     match purify(&input) {
         Ok(clean) => {
-            let (start_tags, body) = purified_wiki_context(&clean, chain)?;
+            let clean = if protect_bom {
+                clean.strip_prefix(' ').ok_or(PurifierError::UnstableFragment)?
+            } else {
+                &clean
+            };
+            let (start_tags, body) = purified_wiki_context(clean, chain)?;
             output.append(start_tags, body)?;
         }
         // The purifier also has token, depth and output limits; DOM node and
@@ -3438,10 +3451,8 @@ mod tests {
             "<div drawio-diagram='drawing &amp; label'></div><span data-oxshelf-checkbox='checked'>label</span>",
         ] {
             for repeats in [7, 13, 23] {
-                let input = format!(
-                    "<div class='section' id='section'>{}</div>",
-                    block.repeat(repeats)
-                );
+                let blocks = vec![block; repeats].join("\u{feff}\r\n");
+                let input = format!("{blocks}<div class='section' id='section'>{blocks}</div>");
                 assert!(wiki_fragment::parse(&input, true).1, "{input}");
                 let single = single_wiki_pass(&input)?;
                 assert_eq!(purify_wiki(&input)?, single);
@@ -3457,6 +3468,39 @@ mod tests {
                 assert!(splits > 0);
                 assert_eq!(split, single, "{block} repeated {repeats} times");
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interior_feff_survives_batching() -> DomainResult<()> {
+        let input = "<p>One</p>\u{feff}<p>Two</p>";
+        assert!(wiki_parses_without_repairs(input));
+        assert_eq!(purify_wiki_with_test_limit(input, 3)?, single_wiki_pass(input)?);
+        Ok(())
+    }
+
+    #[test]
+    fn interior_feff_survives_production_batches() -> DomainResult<()> {
+        let input = format!(
+            "<p>{}</p>\u{feff}<p>{}</p>",
+            "a".repeat(800_000),
+            "b".repeat(300_000)
+        );
+        assert!(wiki_parses_without_repairs(&input));
+        assert_eq!(purify_wiki(&input)?.matches('\u{feff}').count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn interior_feff_survives_removal_of_the_next_batch_prefix() -> DomainResult<()> {
+        for input in [
+            "<p>One</p><!-- note -->\u{feff}<p>Two</p>",
+            "<p>One<input type='checkbox'></p><!-- note -->\u{feff}<p>Two</p>",
+        ] {
+            let single = single_wiki_pass(input)?;
+            assert_eq!(single.matches('\u{feff}').count(), 1);
+            assert_eq!(purify_wiki_with_test_limit(input, 4)?, single);
         }
         Ok(())
     }
@@ -3496,6 +3540,15 @@ mod tests {
         for case in 0..256 {
             let mut input = String::new();
             for _ in 0..rng.random_range(5..12) {
+                if !input.is_empty() {
+                    input.push_str(match rng.random_range(0..5) {
+                        0 => "\u{feff}",
+                        1 => "\u{feff}\u{feff}",
+                        2 => "\r\n\t",
+                        3 => "<!-- note -->\u{feff}",
+                        _ => "",
+                    });
+                }
                 let id = rng.random_range(0..5);
                 match rng.random_range(0..5) {
                     0 => write!(input, "<h2 id='id-{id}'>A &amp; B</h2>"),
@@ -3505,7 +3558,9 @@ mod tests {
                     _ => write!(input, "<div id='id-{id}'><p id='id-1'>One</p><p id='id-0'>Two</p></div>"),
                 }.unwrap();
             }
-            let input = format!("<div id='id-0'>{input}</div>");
+            if case % 2 == 0 {
+                input = format!("<div id='id-0'>{input}</div>");
+            }
             assert!(wiki_fragment::parse(&input, true).1, "{input}");
             let split = purify_wiki_with_test_limit(&input, 18)?;
             assert_eq!(split, single_wiki_pass(&input)?, "case {case}: {input}");
