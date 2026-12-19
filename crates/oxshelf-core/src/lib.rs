@@ -29,6 +29,7 @@ pub mod fuzzing;
 pub mod hooks;
 pub mod markdown;
 pub mod mcp;
+pub mod mirror;
 pub mod permissions;
 pub mod references;
 pub mod revisions;

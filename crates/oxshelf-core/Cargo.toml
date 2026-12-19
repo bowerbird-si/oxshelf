@@ -46,7 +46,6 @@ infer = { version = "0.19", default-features = false }
 percent-encoding = "2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 quick-xml = { version = "0.41", features = ["serialize"] }
-rustix = { version = "1", features = ["fs", "process"] }
 tokio-util = { version = "0.7", features = ["io"] }
 futures-util = "0.3"
 rand = "0.10"
@@ -74,6 +73,9 @@ url.workspace = true
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 
 tempfile.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
 
 [lints]
 workspace = true

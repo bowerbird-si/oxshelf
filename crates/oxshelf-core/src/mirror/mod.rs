@@ -1,0 +1,8 @@
+//! Pure engine for mirroring a local folder of Markdown files into a book.
+//!
+//! ```no_run
+//! let index = oxshelf_core::mirror::scan::scan(std::path::Path::new("manual"))?;
+//! # Ok::<(), oxshelf_core::mirror::scan::ScanError>(())
+//! ```
+
+pub mod scan;
