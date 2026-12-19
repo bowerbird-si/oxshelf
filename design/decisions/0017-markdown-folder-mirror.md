@@ -119,6 +119,9 @@ The folder becomes one book, so every relative link between its files can resolv
 | A subfolder with no Markdown file anywhere below it | Nothing (its files stay link targets) |
 
 - `README.md` is matched without regard to case.
+- Only `README.md` stands for its folder; `index.md` is an ordinary page. Git hosts show `README.md` as a
+  folder's page, and documentation tools disagree about which name wins when a folder has both. A later
+  option can name other index files.
 - A chapter's name is its folder README's name (section 5) when it has one, otherwise the folder name. Its
   description is the README's `description` front matter value when that is a string, otherwise empty.
 - A generated folder page is named after the folder and lists links to its entries in order.

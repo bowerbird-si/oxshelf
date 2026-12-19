@@ -65,6 +65,7 @@ One folder is one book, so every relative link between its files can resolve.
 | A subfolder with no Markdown file anywhere below it | Nothing; its files stay link targets |
 
 - Pages are files whose name ends in `.md`, in any case. `README.md` is recognised in any case too.
+- Only `README.md` stands for its folder. An `index.md` is an ordinary page.
 - Entries whose name starts with `.` (`.git`, `.github`) are ignored. Symbolic links and names that are
   not valid UTF-8 are skipped and listed in the report.
 - A chapter takes its name from its `README.md` when the folder has one, otherwise from the folder name.
@@ -74,6 +75,11 @@ One folder is one book, so every relative link between its files can resolve.
 
 A tree four folders deep becomes chapter → folder page → sub-page → sub-page, well inside OxShelf's
 16-level sub-page limit.
+
+The mirror reads the folder exactly as it is on disk, so mirror a checkout, not an export. An export can
+leave files out without a word: `git archive` drops every path marked `export-ignore` in `.gitattributes`,
+and some repositories mark `README.md` that way. Folder pages are then generated instead of taken from
+the README, and links to the dropped files show up in the report as `missing`.
 
 ## Front matter
 
