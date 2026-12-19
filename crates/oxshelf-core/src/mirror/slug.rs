@@ -5,20 +5,8 @@
 //! assert_eq!(encode_id(&slug("Über uns")), "h-.c3.bcber-uns");
 //! ```
 
-// This port and the generated Unicode ranges derive from github-slugger 2.0.0.
-// Copyright (c) 2015, Dan Flettre <fletd01@yahoo.com>
-//
-// Permission to use, copy, modify, and/or distribute this software for any purpose
-// with or without fee is hereby granted, provided that the above copyright notice
-// and this permission notice appear in all copies.
-//
-// THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
-// REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY
-// AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
-// INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
-// LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
-// OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
-// PERFORMANCE OF THIS SOFTWARE.
+// Ported from github-slugger 2.0.0 (https://github.com/Flet/github-slugger), ISC License: the slug
+// algorithm and the generated Unicode ranges. The upstream copyright and permission notice are in NOTICE.
 
 use std::{collections::HashMap, fmt::Write};
 
