@@ -11,6 +11,7 @@ use oxshelf_core::{
     config::OxShelfConfig,
     db::{DbKind, DbPool, Sql},
     entities::{ContainerInput, CopyInput},
+    exports::{ImportRepo, ImportUploadError},
     media::{ImageService, MediaStorage, PageImageKind},
     mirror::apply::{Error as MirrorError, Options, detach, run},
     models::{EntityKey, EntityType},
@@ -24,6 +25,7 @@ use oxshelf_core::{
 };
 use std::{
     fs,
+    io::{Cursor, Write},
     panic::{AssertUnwindSafe, resume_unwind},
     path::Path,
 };
@@ -389,6 +391,22 @@ async fn fixture_round_trip(
             );
         };
     }
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file("data.json", zip::write::SimpleFileOptions::default())?;
+    zip.write_all(br#"{"page":{"name":"Imported page","html":"<p>Notes</p>"}}"#)?;
+    let imports = ImportRepo::new(repo, &storage, 10_000);
+    let pending = imports.store(actor, zip.finish()?.into_inner()).await?;
+    for parent in [book.entity.key, chapter.key] {
+        let error = imports.run(actor, pending.id, Some(parent), &config).await.err();
+        assert!(
+            matches!(
+                error,
+                Some(ImportUploadError::Domain(DomainError::MirroredReadOnly { .. }))
+            ),
+            "ZIP import into {parent:?} produced {error:?}"
+        );
+    }
+
     let guest = repo.public_user().await?;
     assert!(matches!(
         repo.update_page(&guest, page, &edit).await,
