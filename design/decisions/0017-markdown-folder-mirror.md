@@ -335,7 +335,8 @@ has its own. It must never let a restriction lapse silently:
   links are resolved to those IDs, content is published (one revision per new page), placement is updated, removed files go to the recycle
   bin (children moved first, empty chapters last), references are refreshed for every page whose outgoing
   links changed once all targets are published, and the transaction commits. An empty plan commits
-  nothing. Any failure rolls the whole run back and exits 1: there is no partial state.
+  nothing. Any failure rolls the whole run back: there is no partial state. The run exits 1, or 2 for a
+  usage error, such as a book that another key claimed while this run waited for the lock.
 - The domain lock serialises runs, `mirror:detach`, book deletion and every other write, with one exception
   carried over from 0.3: on PostgreSQL and MariaDB, `bookstack:clear-activity`, `bookstack:clear-views` and
   `bookstack:clear-revisions` delete rows without it
