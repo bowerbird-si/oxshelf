@@ -22,14 +22,14 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
   folder of Markdown files, one way: first-level folders become chapters, deeper folders become folder pages
   with sub-pages, YAML front matter sets names, tags, workflow status and front matter, and relative links and
   GitHub-style heading anchors resolve to the mirrored pages. A page keeps its ID, and so its comments and
-  permissions, when its file is renamed or moved and either has an `id` in its front matter or keeps exactly
-  the same content, with no other renamed, new or removed file without an `id` having that content; a chapter
-  keeps its ID when its folder is renamed and more than half of the new folder's files that the mirror
-  recognises from earlier runs came from the old folder. A run over unchanged files writes nothing; every run
-  reports what changed and the links it could not resolve, applies in one transaction or not at all, and exits
-  with 3 when the run finished and anything it changed is saved, but its report could not be written.
-  `--dry-run` previews a run, `mirror:detach` makes the book editable again. Mirrored pages and chapters are
-  read-only in the web UI, the REST API (HTTP 409) and the MCP server. See
+  its own permissions, when its file is renamed or moved and either has an `id` in its front matter or keeps exactly
+  the same content, provided no other unmatched file or page has that content; a chapter keeps its ID when its
+  folder is renamed and more than half of the new folder's files that the mirror recognises from earlier runs
+  came from the old folder, provided no other new folder does the same. A run over unchanged files writes
+  nothing; every run reports what changed and the links it could not resolve, applies in one transaction or
+  not at all, and exits with 3 when the run finished and anything it changed is saved, but its report could
+  not be written. `--dry-run` previews a run, `mirror:detach` makes the book editable again. Mirrored pages
+  and chapters are read-only in the web UI, the REST API (HTTP 409) and the MCP server. See
   [Markdown folder mirror](docs/markdown-mirror.md).
 - Added the `oxshelf_mirrors` and `oxshelf_mirror_entries` tables (additive migration
   `2026_12_19_000001_create_markdown_mirror_tables`), copied and verified by `oxshelf migrate-db`.

@@ -14,8 +14,9 @@ on the server, updates it and runs the mirror on a timer ([recipe](#keep-the-boo
 1. Create an empty book in the web UI and set its permissions. New pages inherit the book's permissions,
    so restrict the book before the first run, not after it.
 2. Preview the run. `--dry-run` reads and checks the folder, shows what the run would do, and writes
-   nothing. Permissions are checked only when a run applies, so a preview can succeed where the run is
-   then refused:
+   nothing. The preview needs view access to the book, and update access before the book's first run.
+   Permissions on the pages and chapters the run would change are checked only when a run applies, so a
+   preview can succeed where the run is then refused:
 
    ```shellscript
    oxshelf mirror:markdown /srv/docs/handbook --book=handbook --dry-run
@@ -131,11 +132,13 @@ one, otherwise its path. It also follows these changes and keeps the page, its I
 permissions:
 
 - a file that gains or loses an `id`;
-- a file without an `id` renamed or moved without changes to its content, as long as no other renamed, new
-  or removed file without an `id` has exactly the same content;
+- a file without an `id` renamed or moved without changes to its content, as long as the pairing is
+  unique: once the rules above have matched what they can, no other unmatched file or page has exactly the
+  same content;
 - a `README.md` that appears in or disappears from a deeper folder;
 - a folder renamed, when more than half of the files in the new folder that the mirror recognises from
-  earlier runs came from the old folder.
+  earlier runs came from the old folder, and no other new folder does the same. A folder split in two
+  keeps its ID in neither half.
 
 A file without an `id` that is renamed and edited in the same change becomes a new page, and the old page
 goes to the recycle bin. Give an `id` to pages that people link to from outside the book, so their links
@@ -213,14 +216,18 @@ recycle bin keep working.
 ### Permissions
 
 Restrict parts of a mirrored book as you would any other: set permissions on a chapter or page. The mirror
-never changes permissions. A page or chapter keeps its ID, and so its permissions, across content
+never changes permissions. A page or chapter keeps its ID, and so its own permissions, across content
 updates and across the renames and moves the mirror recognises ([Renames and identity](#renames-and-identity)).
 
-Removal is the one case where a restriction could lapse. If a restricted chapter's folder is removed, or
-renamed beyond recognition, and comes back, its new chapter would start without the restriction. So a run
-that would remove a chapter or page with its own permissions stops before writing, names each one, and
-exits 1. Move the restriction first (to the new chapter, or to the book), then run again with
-`--allow-restricted-removal`.
+Two changes in the folder can loosen access:
+
+- A move. A page whose file moves to another folder keeps its own permissions, but inherits from its new
+  chapter instead of the old one, as with a move in the web UI. If a page must stay restricted wherever its
+  file goes, restrict the page itself or the whole book.
+- A removal. If a restricted chapter's folder is removed, or renamed beyond recognition, and comes back,
+  its new chapter would start without the restriction. So a run that would remove a chapter or page with
+  its own permissions stops before writing, names each one, and exits 1. Move the restriction first (to the
+  new chapter, or to the book), then run again with `--allow-restricted-removal`.
 
 ### Removed files
 
@@ -318,7 +325,7 @@ How it works:
   step:
 
   ```ini
-  ExecStart=/usr/bin/git -C /srv/docs/handbook-repo submodule update --init --recursive --force
+  ExecStart=/usr/bin/git -C /srv/docs/handbook-repo submodule update --init --recursive --checkout --force
   ExecStart=/usr/bin/git -C /srv/docs/handbook-repo submodule foreach --recursive git clean -ffdx --quiet
   ```
 - Runs find the book by its slug. Renaming a mirrored book changes its slug, so later runs no longer reach
