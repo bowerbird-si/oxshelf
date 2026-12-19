@@ -6,6 +6,8 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-20
+
 ### Changed
 
 - **Breaking:** the database gets two new tables. There is no way back to 0.3.x on an upgraded database:

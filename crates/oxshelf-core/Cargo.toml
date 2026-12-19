@@ -19,7 +19,7 @@ exclude = [
 
 [dependencies]
 dotenvy.workspace = true
-oxshelf-mail = { path = "../oxshelf-mail", version = "0.3.2" }
+oxshelf-mail = { path = "../oxshelf-mail", version = "0.4.0" }
 bcrypt = "0.19"
 deunicode = "1"
 laravel-rust-htmldiff.workspace = true
