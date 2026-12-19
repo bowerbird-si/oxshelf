@@ -2,7 +2,7 @@
 use oxshelf_views::ViewEngine;
 use std::path::Path;
 
-const BASE_VIEW_COUNT: usize = 316;
+const BASE_VIEW_COUNT: usize = 317;
 
 fn root() -> &'static Path {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../oxshelf"))
@@ -11,6 +11,35 @@ fn root() -> &'static Path {
 #[test]
 fn all_views_compile() -> Result<(), oxshelf_views::ViewError> {
     assert_eq!(ViewEngine::new(root(), None)?.compile_all()?, BASE_VIEW_COUNT);
+    Ok(())
+}
+
+#[test]
+fn legacy_github_only_login_omits_password_and_registration_controls() -> Result<(), oxshelf_views::ViewError>
+{
+    use oxshelf_views::RenderRequestContext;
+    use serde_json::json;
+
+    let engine = ViewEngine::new(root(), None)?;
+    let mut context = RenderRequestContext::default();
+    context
+        .settings
+        .insert("registration-enabled".into(), json!(true));
+    context.config.insert("auth.method".into(), json!("standard"));
+    context.config.insert("auth.github_only".into(), json!(true));
+    let html = engine.render(
+        "auth.login",
+        json!({
+            "auth_method": "standard",
+            "github_only": true,
+            "social_drivers": {"github": "GitHub"}
+        }),
+        &context,
+    )?;
+    assert!(html.contains("Continue with GitHub"));
+    assert!(!html.contains(r#"name="password""#));
+    assert!(!html.contains("/password/email"));
+    assert!(!html.contains(r#"href="/register""#));
     Ok(())
 }
 

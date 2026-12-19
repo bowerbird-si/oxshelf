@@ -18,7 +18,7 @@
 @endif
 
 @if(php::boolval(current_user(context('user')).is_guest))
-    @if(php::boolval(setting(context('settings'), 'registration-enabled')) && [config(context('config'), 'auth.method')].contains_strict('standard'))
+    @if(!php::boolval(config(context('config'), 'auth.github_only')) && php::boolval(setting(context('settings'), 'registration-enabled')) && [config(context('config'), 'auth.method')].contains_strict('standard'))
         <a href="{{ php::echo(url(context('app_url'), '/register')) }}">@icon('new-user'){{ php::echo(trans('auth.sign_up')) }}</a>
     @endif
     <a href="{{ php::echo(url(context('app_url'), '/login'))  }}">@icon('login'){{ php::echo(trans('auth.log_in')) }}</a>

@@ -525,7 +525,8 @@ async fn shared_props(req: &WebRequest<'_>, include_nav: bool) -> Result<Map<Str
             "oidcName": req.app.config.oidc().name,
             "saml2Name": req.app.config.saml2().name,
             "logoutUrl": req.app.location(logout_path),
-            "registrationEnabled": req.ctx.settings.get("registration-enabled").and_then(Value::as_bool).unwrap_or(false),
+            "registrationEnabled": !req.app.config.social().github_login_only()
+                && req.ctx.settings.get("registration-enabled").and_then(Value::as_bool).unwrap_or(false),
             "drawioEnabled": req.app.config.drawio().is_some(),
             "embeddingsEnabled": req.app.embedding_provider().is_some(),
             "mcpEnabled": req.app.config.mcp().enabled,

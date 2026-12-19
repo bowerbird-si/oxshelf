@@ -977,6 +977,10 @@ impl WebRequest<'_> {
             "auth.method".into(),
             json!(self.app.config.auth_method().as_str()),
         );
+        self.ctx.config.insert(
+            "auth.github_only".into(),
+            json!(self.app.config.social().github_login_only()),
+        );
         self.ctx
             .config
             .insert("oidc.name".into(), json!(self.app.config.oidc().name));
