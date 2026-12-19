@@ -126,6 +126,19 @@ pub(super) fn parse(input: &str, scripting_enabled: bool) -> (Document, bool) {
     (document, unrepaired)
 }
 
+pub(super) fn restore_initial_line_feeds(document: &Document) {
+    // HTML parsing consumes one initial line feed in these elements. Put it
+    // back before serialization if the parsed text still starts with one.
+    for node in document.select("pre, listing, textarea").nodes() {
+        if node
+            .first_child()
+            .is_some_and(|child| child.is_text() && child.text().starts_with('\n'))
+        {
+            node.prepend_child(&document.tree.new_text("\n"));
+        }
+    }
+}
+
 #[derive(PartialEq)]
 enum TreeEvent {
     Open(QualName, Vec<Attribute>),

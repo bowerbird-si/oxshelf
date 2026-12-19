@@ -301,16 +301,7 @@ fn purify_wiki_pass(
         }
     }
     let (document, unrepaired) = wiki_fragment::parse(input, true);
-    // HTML parsing consumes the first line feed immediately inside pre and
-    // listing, and DOM serialization doesn't put it back.
-    for node in document.select("pre, listing").nodes() {
-        if node
-            .first_child()
-            .is_some_and(|child| child.is_text() && child.text().starts_with('\n'))
-        {
-            node.prepend_child(&document.tree.new_text("\n"));
-        }
-    }
+    wiki_fragment::restore_initial_line_feeds(&document);
     let output = purify_wiki_children(
         document.html_root(),
         &mut Vec::new(),
@@ -680,6 +671,7 @@ fn purify_wiki_batch(input: &str, transport: bool) -> DomainResult<String> {
     }
     use dom_query::Document;
     let document = Document::fragment(input);
+    wiki_fragment::restore_initial_line_feeds(&document);
     document
         .select("[data-oxshelf-checkbox], [data-oxshelf-diagram]")
         .remove_attrs(&["data-oxshelf-checkbox", "data-oxshelf-diagram"]);
@@ -703,6 +695,7 @@ fn purify_wiki_batch(input: &str, transport: bool) -> DomainResult<String> {
     }
     let cleaned = wiki_purifier()?.clean(&document.select("html").inner_html(), None)?;
     let document = Document::fragment(cleaned.as_str());
+    wiki_fragment::restore_initial_line_feeds(&document);
     for node in document.select("div[data-oxshelf-diagram]").nodes() {
         if let Some(value) = node.attr("data-oxshelf-diagram") {
             node.set_attr("drawio-diagram", &value);
@@ -3735,6 +3728,50 @@ mod tests {
                 laravel_rust_purifier::PurifierError::UnstableFragment
             ))
         ));
+    }
+
+    #[test]
+    fn final_tree_matches_the_first_verified_join() -> DomainResult<()> {
+        let page = format!(
+            "<input type='checkbox'><pre>\n\n\n\n\nNotes</pre></aside><p>{}</p><p>{}</p>",
+            "a".repeat(600_000),
+            "b".repeat(600_000)
+        );
+        assert!(!wiki_parses_without_repairs(&page));
+        let (_, tree) = purify_wiki_pass(&page, false, &mut purify_wiki_batch)?;
+        let final_html = purify_wiki(&page)?;
+        tree.expect("a verified repaired join").verify(&final_html)?;
+        assert_eq!(
+            wiki_fragment::reader_fragment(&final_html)
+                .select("pre")
+                .text()
+                .as_ref(),
+            "\n\n\n\nNotes"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn purifier_preserves_initial_line_feeds_through_writes_and_reads() -> DomainResult<()> {
+        for tag in ["pre", "listing"] {
+            for marker in ["", "<input type='checkbox'>"] {
+                for count in 1..=5 {
+                    let page = format!("{marker}<{tag}>{}Notes</{tag}>", "\n".repeat(count));
+                    let (_, stored) = ContentOptions::default().prepare(&page)?;
+                    assert_eq!(ContentOptions::prepare_for_read(&stored)?, stored);
+                    let text = |html: &str| wiki_fragment::reader_fragment(html).html_root().text();
+                    assert_eq!(text(&stored), text(&page), "{page:?}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_checkbox_pages_keep_the_remaining_pre_line_feeds() -> DomainResult<()> {
+        let stored = "<input type=\"checkbox\" disabled=\"disabled\"><pre>\n\n\nNotes</pre>";
+        assert_eq!(ContentOptions::prepare_for_read(stored)?, stored);
+        Ok(())
     }
 
     #[test]
