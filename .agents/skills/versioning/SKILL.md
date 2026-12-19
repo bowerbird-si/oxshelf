@@ -76,12 +76,12 @@ diffs.
 ```markdown
 ## [0.4.0] - 2026-12-20
 
-Requires `laravel-rust` 0.3.
+Requires `laravel-rust` 0.4.
 
 ### Changed
 
 - **Breaking:** `Config::length` defaults to 6 instead of 5, as in mews/captcha 3.5.
-- **Breaking:** requires `laravel-rust` 0.3 (was 0.2).
+- **Breaking:** requires `laravel-rust` 0.4 (was 0.3).
 
 ### Deprecated
 
