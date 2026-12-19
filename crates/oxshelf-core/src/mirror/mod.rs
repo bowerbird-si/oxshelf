@@ -6,6 +6,7 @@
 //! ```
 
 pub mod front_matter;
+pub mod hierarchy;
 pub mod render;
 pub mod scan;
 pub mod slug;
