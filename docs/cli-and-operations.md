@@ -14,7 +14,7 @@ Short flags shared across maintenance commands: `-a` (`--all`), `-f` (`--force`)
 | `--help`, `-h`, `help` | `oxshelf --help` | Prints global command usage without loading `.env` or connecting to the database. Pass `<command> --help` for per-command syntax. |
 | `--healthcheck` | `oxshelf --healthcheck` | Reads `OXSHELF_LISTEN` and `APP_URL` mount path, normalizes wildcard `0.0.0.0` / `::` to `127.0.0.1` / `[::1]`, rejects non-loopback targets, sends a 3-second loopback `GET <mount>/status` check without following redirects, and exits `0` on HTTP `200` or `1` otherwise. |
 | `serve` | `oxshelf serve` | Default when no subcommand is given. Validates transport policy, initializes logging and optional OpenTelemetry, boots or recognizes the database, logs any startup MFA/SSO warnings, loads services and runtime assets, binds `OXSHELF_LISTEN` (`127.0.0.1:8080` default), and drains cleanly on `SIGINT` or `SIGTERM`. |
-| `migrate` | `oxshelf migrate` | Installs the 41-table BookStack v26.09.3 baseline (or recognizes an existing matching baseline) and applies all additive `oxshelf_migrations` (`mcp_*`, one-time `access-mcp` seeding, sub-pages/wikilinks, canonical block docs, page embeddings + optional `pgvector` mirror, signed webhooks, and watch digests). |
+| `migrate` | `oxshelf migrate` | Installs the 41-table BookStack v26.09.3 baseline (or recognizes an existing matching baseline) and applies all additive `oxshelf_migrations` (`mcp_*`, one-time `access-mcp` seeding, sub-pages/wikilinks, canonical block docs, page embeddings + optional `pgvector` mirror, signed webhooks, watch digests, and Markdown folder mirrors). |
 | `migrate-db` | `oxshelf migrate-db --help` | Copies and verifies an offline database across MySQL, MariaDB, PostgreSQL, or SQLite using explicit URLs and prefixes. Does not read the server `.env`. See [Multi-database engines and `migrate-db`](multi-database.md). |
 | `reindex-search` | `oxshelf reindex-search` | Ensures migrations are applied and backfills `search_terms` across all entities. |
 | `search:reindex-embeddings` | `oxshelf search:reindex-embeddings [--batch-size=<n>] [-f] [--json]` | Backfills or forces (`-f`) semantic embedding chunks in `oxshelf_page_embeddings` (and PostgreSQL `pgvector` mirror when enabled) using the configured `EMBEDDINGS_*` provider. |
@@ -228,6 +228,16 @@ docker run -d --name oxshelf \
 ```
 
 **How it works and pitfalls:** Because the binary embeds all read-only assets, `/data` holds only your `.env`, `storage/`, `public/uploads/`, optional `themes/`, and any CA bundle such as `/data/db-ca.pem`. Do not blindly reuse a host `.env` that sets `DB_HOST=127.0.0.1` or `OXSHELF_LISTEN=127.0.0.1:8080`: inside a bridged container, `127.0.0.1` refers to the container's own loopback interface, so neither a host database nor Docker's `-p 127.0.0.1:8080:8080` port mapping will connect. Keep `/srv/oxshelf-data` and `/srv/oxshelf-data/.env` owned by `65532:65532` (`0600` on `.env`) and avoid symlinks inside `/data` so Unix `O_NOFOLLOW` confinement checks pass. Because `HEALTHCHECK` invokes `/opt/app/oxshelf --healthcheck` (which normalizes `0.0.0.0:8080` to `127.0.0.1:8080` internally), no `curl` or shell is needed in the container image.
+
+## Upgrade OxShelf
+
+`oxshelf serve` and `oxshelf migrate` apply new migrations to the database. An older OxShelf refuses a
+database that a newer one has migrated, so a release that adds migrations is marked **Breaking** in the
+[changelog](https://github.com/bowerbird-si/oxshelf/blob/main/CHANGELOG.md).
+
+**0.4.0** adds the Markdown folder mirror tables. There is no way back to 0.3.x on an upgraded database:
+OxShelf 0.3.x refuses to start on it. Take a database backup before upgrading; restoring it is the only way
+to run 0.3.x again.
 
 ## Cut over to another database engine
 

@@ -301,7 +301,8 @@ How it works:
 - The `ExecStart` lines run in order. If one fails, the rest do not run, and the book keeps its last good
   state.
 - `fetch` and `reset --hard` make the checkout match the remote branch exactly, also after the branch was
-  rewritten or rewound. Use a checkout nobody works in: local changes are discarded.
+  rewritten or rewound. Use it only for a clone nobody works in: the reset discards local commits and
+  changes without asking.
 - A run over an unchanged checkout writes nothing, so a short interval costs only the read.
 - The JSON report lands in the journal. Watch it for unresolved links and for the restricted-removal
   refusal.
