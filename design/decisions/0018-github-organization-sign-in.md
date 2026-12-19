@@ -70,7 +70,7 @@ Startup validation fails closed. OxShelf refuses to start when any of these is w
 - **`GITHUB_LOGIN_ONLY=true`** requires `AUTH_METHOD=standard`, an active GitHub driver, no other active
   social driver, and a valid `APP_KEY`, which the sign-in code (§7) needs.
 - **`GITHUB_ORG_RECHECK_MINUTES`** must be decimal digits for a number from 5 to 10080 (one week).
-  Surrounding whitespace is ignored, as for every setting.
+  Surrounding whitespace is ignored.
 
 `GITHUB_LOGIN_ONLY` without `GITHUB_ALLOWED_ORGS` is allowed. Only accounts that already linked GitHub can
 then sign in, plus anyone at all when `GITHUB_AUTO_REGISTER=true`. OxShelf logs a startup warning for that
@@ -143,8 +143,8 @@ guess the cause. An incomplete search never gives a definitive `not_member`.
   GitHub user if there is one, and the guest user otherwise. This activity type is OxShelf's own, not
   BookStack's. It is audit-only: anyone with a GitHub account can cause one, so it reaches no webhook or
   activity listener, and `ActivityType::all()` (BookStack's catalog, used for webhook events) leaves it
-  out. The audit page's event list includes it when an organization list is set, and the audit log can be
-  filtered by it.
+  out. The legacy audit page's event picker lists it when an organization list is set; on the default audit
+  page, the audit log is filtered by typing its event name.
 - It logs one `warn` line with the same fields.
 - It changes nothing else. It doesn't end the person's other sessions or revoke their API tokens, because
   the cause may be a GitHub outage.
