@@ -134,8 +134,11 @@ The folder becomes one book, so every relative link between its files can resolv
 - Front matter is a YAML mapping between a first line `---` and the next line that is `---` or `...`; a
   leading byte-order mark is allowed. An unclosed block is not front matter. The block is removed from the
   body. YAML is parsed by `laravel-rust-yaml-core` with its alias, depth and size limits and date-time
-  parsing on, behind one internal function. A sequence or scalar at the top level, a tagged value or
-  invalid YAML is a run error naming the file.
+  parsing on, behind one internal function. A sequence or scalar at the top level, a custom tag (`!name`),
+  a `!php/…` tag, a value JSON cannot hold (such as `!!binary` bytes that are not UTF-8) or invalid YAML is
+  a run error naming the file. The standard YAML tags (`!!str`, `!!int`, `!!float`, `!!bool`, `!!null`,
+  `!!binary` and the bare `!`) are read as the plain value they name: the parser resolves them before the
+  mirror sees the value, so `!!str 12` is the text `12`.
 - `title` (a string) becomes the page name. Without it, the text of a leading level-1 heading is the name;
   without that, the file name without `.md`. A leading level-1 heading whose text equals the page name is
   removed from the body after heading IDs are assigned (section 7).

@@ -353,11 +353,25 @@ mod tests {
     }
 
     #[test]
+    fn reads_standard_yaml_tags_as_the_plain_values_they_name() {
+        let input = b"---\na: !!str blue\nb: !!int 3\nc: !!float 1.5\nd: !!bool true\ne: !!null\nf: ! text\ng: !!binary Ymx1ZQ==\nh: !!str 12\n---\n";
+        let doc = parse("a.md", input, "id").unwrap();
+        assert_eq!(
+            doc.extra,
+            json!({"a":"blue","b":3,"c":1.5,"d":true,"e":null,"f":"text","g":"blue","h":"12"})
+        );
+    }
+
+    #[test]
     fn rejects_invalid_or_unrepresentable_metadata() {
         for yaml in [
             "[]",
             "null",
             "x: !custom value",
+            "x: !php/object 'O:8:\"stdClass\":0:{}'",
+            "x: !php/const PHP_EOL",
+            "x: !php/enum Suit::Hearts",
+            "x: !!binary /w==",
             "id: ''",
             "id: true",
             "id: 2026-01-03",

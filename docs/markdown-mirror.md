@@ -54,7 +54,8 @@ revision, no activity, no index update.
 Base URLs must be absolute `http` or `https` URLs that end in `/`, without user name, query or fragment.
 
 The command needs a Unix system (Linux, macOS, the BSDs): it reads the folder through directory handles so
-that no symbolic link can lead it outside.
+that no symbolic link can lead it outside. A hard link looks like any other file, so the mirror reads it:
+keep hard links to files outside the folder out of a mirrored folder.
 
 ## How the folder becomes a book
 
@@ -123,7 +124,8 @@ owner: platform team
 | `draft`, `wip` | Draft (a label; the page is still published) |
 
 Any other status value sets no status and appears as a warning in the report. Invalid YAML, a list at the
-top level or a tagged value (`!something`) stops the run and names the file.
+top level, a custom tag (`!something`) or a `!php/…` tag stops the run and names the file. Standard YAML
+tags such as `!!str` and `!!int` are read as the plain value they name.
 
 ## Renames and identity
 
