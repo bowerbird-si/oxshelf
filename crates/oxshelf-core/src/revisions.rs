@@ -2160,7 +2160,10 @@ impl Repository {
             PermissionApplicator::new(self, actor)
                 .require(db, page, Permission::Update)
                 .await?;
-            return Err(DomainError::MirroredReadOnly { source_path });
+            return Err(DomainError::MirroredReadOnly {
+                kind: page.key.kind,
+                source_path,
+            });
         }
         Ok(())
     }

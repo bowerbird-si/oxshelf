@@ -38,14 +38,22 @@ pub enum DomainError {
     /// The folder mirror owns the requested content.
     ///
     /// ```
-    /// let error = oxshelf_core::DomainError::MirroredReadOnly { source_path: "guide.md".into() };
-    /// assert!(error.to_string().contains("read-only"));
+    /// use oxshelf_core::{DomainError, models::EntityType};
+    /// let error = DomainError::MirroredReadOnly { kind: EntityType::Page, source_path: "guide.md".into() };
+    /// assert_eq!(
+    ///     error.to_string(),
+    ///     "This page is mirrored from `guide.md` and is read-only. Change the file and run the mirror again."
+    /// );
+    /// let chapter = DomainError::MirroredReadOnly { kind: EntityType::Chapter, source_path: "setup".into() };
+    /// assert!(chapter.to_string().starts_with("This chapter is mirrored from `setup`"));
+    /// let book = DomainError::MirroredReadOnly { kind: EntityType::Book, source_path: ".".into() };
+    /// assert!(book.to_string().starts_with("This book is mirrored from a folder of Markdown files"));
     /// ```
-    #[error(
-        "This page is mirrored from `{source_path}` and is read-only. Change the file and run the mirror again."
-    )]
+    #[error("{}", mirrored_read_only(.kind, .source_path))]
     MirroredReadOnly {
-        /// Path relative to the mirrored folder.
+        /// The mirrored item that refused the write: a page, a chapter or the claimed book.
+        kind: crate::models::EntityType,
+        /// Path relative to the mirrored folder (`.` for the book).
         source_path: String,
     },
     /// A page changed after the caller last read it.
@@ -109,6 +117,21 @@ pub enum DomainError {
     /// Password hashing could not be completed.
     #[error("password hashing failed")]
     Password,
+}
+
+fn mirrored_read_only(kind: &crate::models::EntityType, source_path: &str) -> String {
+    use crate::models::EntityType;
+    match kind {
+        EntityType::Page => format!(
+            "This page is mirrored from `{source_path}` and is read-only. Change the file and run the mirror again."
+        ),
+        EntityType::Chapter => format!(
+            "This chapter is mirrored from `{source_path}` and is read-only. Change the files and run the mirror again."
+        ),
+        EntityType::Book | EntityType::Shelf => {
+            "This book is mirrored from a folder of Markdown files and is read-only. Change the files and run the mirror again.".into()
+        }
+    }
 }
 
 /// Result of a domain operation.

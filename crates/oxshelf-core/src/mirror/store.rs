@@ -213,7 +213,10 @@ impl crate::repository::Repository {
             EntityType::Shelf => None,
         };
         match source_path {
-            Some(source_path) => Err(crate::DomainError::MirroredReadOnly { source_path }),
+            Some(source_path) => Err(crate::DomainError::MirroredReadOnly {
+                kind: key.kind,
+                source_path,
+            }),
             None => Ok(()),
         }
     }
