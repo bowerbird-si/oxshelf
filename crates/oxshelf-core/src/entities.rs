@@ -484,30 +484,46 @@ fn unique_wiki_ids(html: String) -> String {
     }
     let mut ids = HashSet::new();
     let mut output = String::new();
-    let mut rest = html.as_str();
     let mut kept = 0;
-    while let Some(open) = rest.find('<') {
-        rest = &rest[open..];
-        let Some(tag) = wiki_start_tag(rest) else {
-            break;
-        };
-        let mut quoted = tag.split('"');
-        let mut offset = html.len() - rest.len();
-        while let (Some(prefix), Some(value)) = (quoted.next(), quoted.next()) {
-            offset += prefix.len() + 1;
-            if prefix.ends_with(" id=") && !ids.insert(value) {
-                output.push_str(&html[kept..offset - " id=\"".len()]);
-                kept = offset + value.len() + 1;
-            }
-            offset += value.len() + 1;
+    for (attribute, value) in wiki_id_attributes(&html) {
+        if !ids.insert(value) {
+            output.push_str(&html[kept..attribute.start]);
+            kept = attribute.end;
         }
-        rest = &rest[tag.len()..];
     }
     if kept == 0 {
         return html;
     }
     output.push_str(&html[kept..]);
     output
+}
+
+// Both wiki serializers use a space before attributes and quote their values.
+// ID values in this already purified HTML are ASCII and need no decoding.
+fn wiki_id_attributes(html: &str) -> impl Iterator<Item = (std::ops::Range<usize>, &str)> {
+    let mut rest = html;
+    std::iter::from_fn(move || {
+        while let Some(open) = rest.find('<') {
+            rest = &rest[open..];
+            let tag = wiki_start_tag(rest)?;
+            let mut quoted = tag.split('"');
+            let mut offset = html.len() - rest.len();
+            rest = &rest[tag.len()..];
+            while let (Some(prefix), Some(value)) = (quoted.next(), quoted.next()) {
+                offset += prefix.len() + 1;
+                if prefix.ends_with(" id=") {
+                    let end = offset + value.len() + 1;
+                    return Some((offset - " id=\"".len()..end, value));
+                }
+                offset += value.len() + 1;
+            }
+        }
+        None
+    })
+}
+
+pub(crate) fn retained_wiki_ids(html: &str) -> impl Iterator<Item = &str> {
+    wiki_id_attributes(html).map(|(_, id)| id)
 }
 
 // The published purifier deliberately drops form controls and only accepts custom

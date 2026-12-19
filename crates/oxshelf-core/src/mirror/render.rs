@@ -13,7 +13,7 @@ use super::{
 use dom_query::{Document, NodeRef};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode, utf8_percent_encode};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use url::Url;
 
 /// The written anchor names and their stored IDs.
@@ -24,7 +24,7 @@ use url::Url;
 /// ~~~
 pub type Anchors = BTreeMap<String, String>;
 
-/// A rendered page awaiting link resolution and purification.
+/// A rendered page with verified anchors, awaiting link resolution.
 ///
 /// ~~~
 /// use oxshelf_core::mirror::render::prepare;
@@ -49,9 +49,22 @@ pub struct Prepared {
     /// # }
     /// ~~~
     pub anchors: Anchors,
-    html: String,
+    html: PreparedHtml,
     allow_batching: bool,
 }
+
+#[derive(Debug)]
+enum PreparedHtml {
+    Pending(String),
+    Clean {
+        html: String,
+        original_with_links: Option<String>,
+    },
+}
+
+type AnchorCandidates = BTreeMap<String, Vec<String>>;
+
+const LINK_ATTRIBUTES: &str = "a[href], img[src]";
 
 /// Rendering and link configuration errors.
 ///
@@ -114,8 +127,8 @@ pub fn prepare(path: &str, body: &str, title: Option<&str>) -> Result<Prepared, 
     crate::entities::validate_name(name).map_err(error)?;
 
     let mut ids = IdAllocator::default();
-    let mut anchors = Anchors::new();
-    reserve_raw(&doc, &mut ids, &mut anchors);
+    let mut candidates = AnchorCandidates::new();
+    reserve_raw(&doc, &mut ids, &mut candidates);
     let mut slugger = Slugger::default();
     for node in doc.select("h1, h2, h3, h4, h5, h6").nodes() {
         let github = slugger.slug(&node.text());
@@ -127,7 +140,7 @@ pub fn prepare(path: &str, body: &str, title: Option<&str>) -> Result<Prepared, 
             },
             |id| id.to_string(),
         );
-        anchors.entry(github).or_insert(stored);
+        candidates.entry(github).or_default().push(stored);
     }
     if let Some(heading) = leading.filter(|node| node.text().trim() == name) {
         let mut markers = String::new();
@@ -142,10 +155,37 @@ pub fn prepare(path: &str, body: &str, title: Option<&str>) -> Result<Prepared, 
         root.prepend_html(markers.as_str());
         heading.remove_from_parent();
     }
+    let original = root.inner_html().to_string();
+    let has_links = !candidates.is_empty() && doc.select(LINK_ATTRIBUTES).exists();
+    let (html, anchors) = if candidates.is_empty() {
+        (PreparedHtml::Pending(original), Anchors::new())
+    } else if has_links && allow_batching && !body.contains('<') {
+        // With no raw HTML, Markdown generates explicit, independent blocks.
+        // Keep each anchor's whole top-level block, including all its wrapper
+        // tags. Generated IDs are unique, so omitted blocks cannot claim them.
+        // This leaves the expensive full-page pass for after link rewriting.
+        let blocks = anchor_blocks(&doc);
+        let clean = clean_html(path, &blocks, true)?;
+        (
+            PreparedHtml::Pending(original),
+            surviving_anchors(&clean, candidates),
+        )
+    } else {
+        let html = clean_html(path, &original, allow_batching)?;
+        let anchors = surviving_anchors(&html, candidates);
+        let original_with_links = has_links.then_some(original);
+        (
+            PreparedHtml::Clean {
+                html,
+                original_with_links,
+            },
+            anchors,
+        )
+    };
     Ok(Prepared {
         name: name.into(),
         anchors,
-        html: root.inner_html().to_string(),
+        html,
         allow_batching,
     })
 }
@@ -157,14 +197,14 @@ fn marker(id: &str, output: &mut String) {
     output.push_str("\"></span>");
 }
 
-fn reserve_raw(doc: &Document, ids: &mut IdAllocator, anchors: &mut Anchors) {
+fn reserve_raw(doc: &Document, ids: &mut IdAllocator, anchors: &mut AnchorCandidates) {
     for node in doc.select("[id], a[name]").nodes() {
         let id = node.attr("id");
         if !node.has_name("a") {
             if let Some(id) = id {
                 let stored = ids.reserve(&id);
                 node.set_attr("id", &stored);
-                anchors.entry(id.to_string()).or_insert(stored);
+                anchors.entry(id.to_string()).or_default().push(stored);
             }
             continue;
         }
@@ -176,7 +216,7 @@ fn reserve_raw(doc: &Document, ids: &mut IdAllocator, anchors: &mut Anchors) {
         {
             let stored = ids.reserve(written);
             marker(&stored, &mut markers);
-            anchors.entry(written.to_string()).or_insert(stored);
+            anchors.entry(written.to_string()).or_default().push(stored);
         }
         node.remove_attr("id");
         node.remove_attr("name");
@@ -185,6 +225,47 @@ fn reserve_raw(doc: &Document, ids: &mut IdAllocator, anchors: &mut Anchors) {
             node.unwrap_node();
         }
     }
+}
+
+fn anchor_blocks(doc: &Document) -> String {
+    let root = root(doc);
+    let blocks: HashSet<_> = doc
+        .select("[id]")
+        .nodes()
+        .iter()
+        .map(|node| {
+            node.ancestors_it(None)
+                .take_while(|ancestor| ancestor.id != root.id)
+                .last()
+                .unwrap_or(*node)
+                .id
+        })
+        .collect();
+    let mut html = String::new();
+    for block in root.children_it(false).filter(|child| blocks.contains(&child.id)) {
+        html.push_str(&block.html());
+    }
+    html
+}
+
+fn surviving_anchors(html: &str, candidates: AnchorCandidates) -> Anchors {
+    let stored_ids: HashSet<_> = crate::entities::retained_wiki_ids(html).collect();
+    candidates
+        .into_iter()
+        .filter_map(|(written, ids)| {
+            let stored = ids.into_iter().find(|id| stored_ids.contains(id.as_str()))?;
+            Some((written, stored))
+        })
+        .collect()
+}
+
+fn clean_html(file: &str, html: &str, allow_batching: bool) -> Result<String, RenderError> {
+    let html =
+        super::purify(html, allow_batching).map_err(|error| RenderError::Content(file.into(), error))?;
+    if html.len() > MAX_HTML_BYTES {
+        return Err(RenderError::HtmlLimit(file.into()));
+    }
+    Ok(html)
 }
 
 /// Validated base URLs for supplementary files and images.
@@ -651,7 +732,7 @@ impl<'a, 'target, F: Fn(&str) -> Option<Target<'target>>> Rewrite<'a, F> {
     }
 }
 
-/// Rewrites links using the complete index, then sanitizes the page.
+/// Rewrites links using the complete index and returns sanitized HTML.
 ///
 /// The resolver receives a normalized Markdown or folder path. Return the final
 /// wiki URL (or a symbolic URL for a dry run) with the target page's anchors.
@@ -672,6 +753,17 @@ pub fn rewrite<'target>(
     resolve: impl Fn(&str) -> Option<Target<'target>>,
     report: &mut LinkReport,
 ) -> Result<String, RenderError> {
+    let (input, clean) = match &page.html {
+        PreparedHtml::Pending(input) => (input, None),
+        PreparedHtml::Clean {
+            html,
+            original_with_links: Some(input),
+        } => (input, Some(html)),
+        PreparedHtml::Clean {
+            html,
+            original_with_links: None,
+        } => return Ok(html.clone()),
+    };
     let mut context = Rewrite {
         file,
         folder,
@@ -681,14 +773,20 @@ pub fn rewrite<'target>(
         resolve,
         report,
     };
-    let doc = Document::fragment(page.html.as_str());
-    for node in doc.select("a[href], img[src]").nodes() {
+    let doc = Document::fragment(input.as_str());
+    let mut changed = false;
+    for node in doc.select(LINK_ATTRIBUTES).nodes() {
         let image = node.has_name("img");
         let attr = if image { "src" } else { "href" };
         if let Some(written) = node.attr(attr) {
             match context.link(&written, image) {
-                Ok(url) => node.set_attr(attr, &url),
+                Ok(url) if url == written.as_ref() => {}
+                Ok(url) => {
+                    changed = true;
+                    node.set_attr(attr, &url);
+                }
                 Err(kind) => {
+                    changed = true;
                     context.issue(&written, kind);
                     if image {
                         node.replace_with(&doc.tree.new_text(node.attr("alt").unwrap_or_default()));
@@ -699,12 +797,12 @@ pub fn rewrite<'target>(
             }
         }
     }
-    let html = super::purify(&root(&doc).inner_html(), page.allow_batching)
-        .map_err(|error| RenderError::Content(file.into(), error))?;
-    if html.len() > MAX_HTML_BYTES {
-        return Err(RenderError::HtmlLimit(file.into()));
+    if !changed && let Some(html) = clean {
+        return Ok(html.clone());
     }
-    Ok(html)
+    // Link edits can replace images with text and change URL attributes.
+    // The wiki policy permits IDs on neither links nor images.
+    clean_html(file, &root(&doc).inner_html(), page.allow_batching)
 }
 
 #[cfg(test)]
@@ -718,14 +816,124 @@ mod tests {
         assert_eq!(page.anchors["start"], "start");
         assert_eq!(page.anchors["start-1"], "start-1-1");
         assert_eq!(page.anchors["über-uns"], "h-.c3.bcber-uns");
+        let PreparedHtml::Clean { html, .. } = &page.html else {
+            panic!("expected purified anchors");
+        };
+        assert!(html.starts_with("<span id=\"start-1\"></span>"), "{html}");
+        assert!(html.contains("<span id=\"old\"></span><a href=\"#start-1\">other</a>"));
+    }
+
+    #[test]
+    fn stripped_same_page_anchor_is_retained_and_reported() {
+        let page = prepare("guide.md", "<em id=\"topic\">Topic</em>\n\n[Jump](#topic)", None).unwrap();
+        assert!(!page.anchors.contains_key("topic"));
+        let mut report = LinkReport::default();
+        let html = rewrite(
+            "guide.md",
+            "",
+            &page,
+            &FolderIndex::default(),
+            &BaseUrls::default(),
+            |_| None,
+            &mut report,
+        )
+        .unwrap();
+        assert!(html.contains("<em>Topic</em>"), "{html}");
+        assert!(html.contains(r##"<a href="#topic">Jump</a>"##), "{html}");
+        assert_eq!(report.unresolved.len(), 1);
+        assert_eq!(report.unresolved[0].kind, LinkKind::Anchor);
+        assert_eq!(report.unresolved[0].link, "#topic");
+    }
+
+    #[test]
+    fn cross_page_links_use_only_surviving_anchor_candidates() {
+        let target = prepare(
+            "other.md",
+            concat!(
+                "<em id='topic'>Topic</em>\n\n",
+                "<form><h2 id='form-heading'>Form heading</h2></form>\n\n",
+                "<em id='duplicate'>First</em><span id='duplicate'>Second</span>\n\n",
+                "<p id='2-valid'>Encoded</p>\n\n",
+                "## Kept heading\n",
+            ),
+            None,
+        )
+        .unwrap();
+        let page = prepare(
+            "guide.md",
+            "[Topic](other.md#topic) [Form](other.md#form-heading) [Duplicate](other.md#duplicate) [Encoded](other.md#2-valid) [Heading](other.md#kept-heading)",
+            None,
+        ).unwrap();
+        let mut index = FolderIndex::default();
+        index.markdown.insert(
+            "other.md".into(),
+            super::super::scan::MarkdownFile {
+                bytes: Vec::new(),
+                hash: [0; 32],
+            },
+        );
+        let mut report = LinkReport::default();
+        let html = rewrite(
+            "guide.md",
+            "",
+            &page,
+            &index,
+            &BaseUrls::default(),
+            |_| Some(Target::page("/link/7".into(), &target.anchors)),
+            &mut report,
+        )
+        .unwrap();
+        assert!(html.contains(r#"<a href="/link/7">Topic</a>"#), "{html}");
+        assert!(html.contains(r#"<a href="/link/7">Form</a>"#), "{html}");
         assert!(
-            page.html.starts_with("<span id=\"start-1\"></span>"),
-            "{}",
-            page.html
+            html.contains(r#"<a href="/link/7#duplicate-1">Duplicate</a>"#),
+            "{html}"
         );
         assert!(
-            page.html
-                .contains("<span id=\"old\"></span><a href=\"#start-1\">other</a>")
+            html.contains(r#"<a href="/link/7#h-2-valid">Encoded</a>"#),
+            "{html}"
+        );
+        assert!(
+            html.contains(r#"<a href="/link/7#kept-heading">Heading</a>"#),
+            "{html}"
+        );
+        assert_eq!(report.unresolved.len(), 2);
+        assert!(
+            report
+                .unresolved
+                .iter()
+                .all(|issue| issue.kind == LinkKind::Anchor)
+        );
+    }
+
+    #[test]
+    fn generated_anchor_blocks_match_the_rewritten_body() {
+        let body = concat!(
+            "# Guide\n\n",
+            "[Nested](#%6eested) [Title](#guide)\n\n",
+            "> ## Nested\n>\n> - [x] A task\n\n",
+            "| Stock | Count |\n| --- | --- |\n| Trays | 4 |\n",
+        );
+        let page = prepare("guide.md", body, None).unwrap();
+        assert!(matches!(&page.html, PreparedHtml::Pending(_)));
+        let mut report = LinkReport::default();
+        let html = rewrite(
+            "guide.md",
+            "",
+            &page,
+            &FolderIndex::default(),
+            &BaseUrls::default(),
+            |_| None,
+            &mut report,
+        )
+        .unwrap();
+        assert!(report.unresolved.is_empty());
+        assert!(html.contains(r##"<a href="#nested">Nested</a>"##), "{html}");
+        assert!(html.contains(r##"<a href="#guide">Title</a>"##), "{html}");
+        let stored_ids: HashSet<_> = crate::entities::retained_wiki_ids(&html).collect();
+        assert_eq!(
+            page.anchors.values().map(String::as_str).collect::<HashSet<_>>(),
+            stored_ids
         );
     }
 
