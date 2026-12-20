@@ -6,6 +6,10 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+### Fixed
+
+- The getting-started and operations guides named the 0.3.2 container image; they now name 0.4.0 (#66).
+
 ## [0.4.0] - 2026-12-20
 
 ### Changed
