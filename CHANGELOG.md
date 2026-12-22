@@ -6,6 +6,57 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
+### Changed
+
+- **Breaking:** `oxshelf_core::mirror::apply::Options` is now `#[non_exhaustive]` with `Options::new()`
+  and builder setters (`with_id_key`, `with_files_url`, `with_images_url`,
+  `with_allow_restricted_removal`, `with_dry_run`, and `with_skip_oversized`) so future mirror options
+  can be added without breaking semver (#62).
+
+### Added
+
+- **Larger wiki pages and tables in the HTML sanitizer (#58):** updated `laravel-rust-purifier` to
+  `0.3.1` and configured an explicit whole-page `ResourceLimits` budget (`2 MiB` bytes, `131,072` HTML
+  nodes, `262,144` markup openers, `131,072` total attributes; `128` per-tag attributes and `128`
+  nesting depth unchanged). Long wiki pages and large reference tables now sanitize in a single HTML5
+  pass across the editor, REST API, MCP server, and Markdown folder mirror, reading back byte for byte.
+- **Skip oversized pages in `mirror:markdown` (#62):** added `--skip-oversized` (and
+  `Options::with_skip_oversized`) to leave Markdown pages over the HTML sanitizer limits out of a mirror
+  run instead of stopping it. Earlier mirrored copies of skipped oversized pages are removed like deleted
+  files (still obeying `--allow-restricted-removal`), each skipped page is listed in the report as
+  `Warning::Oversized` (`OversizedPage`) with its path, measured size, and the limit it met, and links to
+  skipped oversized pages keep their text, lose their target, and are reported as `LinkKind::Skipped`.
+  Stopping the run remains the default.
+
+### Migration from 0.4
+
+If you construct `oxshelf_core::mirror::apply::Options` from Rust code, use `Options::default()` with
+builder setters instead of a struct literal.
+
+Before:
+
+```rust
+use oxshelf_core::mirror::apply::Options;
+
+let options = Options {
+    id_key: "slug",
+    dry_run: true,
+    ..Options::default()
+};
+```
+
+After:
+
+```rust
+use oxshelf_core::mirror::apply::Options;
+
+let options = Options::default()
+    .with_id_key("slug")
+    .with_dry_run(true);
+```
+
 ## [0.4.1] - 2026-12-22
 
 ### Fixed

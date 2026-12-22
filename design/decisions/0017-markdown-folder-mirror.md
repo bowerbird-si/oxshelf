@@ -167,25 +167,33 @@ The folder becomes one book, so every relative link between its files can resolv
   then saves the page through the ordinary save path, which sanitizes it again when content filtering is on
   (the default). Both passes keep the purifier's exact void-element serialization (`<br />`, `<hr />`,
   `<img … />`) even when transport markers appear or disappear, so writes and reads agree byte for byte.
-- The purifier sanitizes a page in one call and limits that call: 1 MiB, 8,192 nodes, and further limits on
-  tokens, attributes, nesting depth and output size. A page over any of them is refused, as in 0.3, on every
-  write path that sanitizes: the mirror always, other writes when content filtering is on (the default; with
-  filtering off, OxShelf stores HTML as given, as 0.3 does). For a mirrored page that is a run error naming
-  the file, its size in bytes, its approximate node count and the two limits; the node count is approximate
-  because the purifier keeps its own count private and the mirror parses the page itself. The planner gathers
-  the errors of every file across both phases before stopping, so one `--dry-run` lists both pages over the
-  limits as rendered and valid pages pushed over the limits by link rewriting (treating links to failed
-  phase-one files as unresolved). In transport mode
-  (below) the purifier receives the HTML as the transport rewrite serializes it, where a non-breaking space is
-  `&nbsp;`, six bytes instead of two; the mirror reports the bytes it generated, so a page refused only for
-  that reason is reported as meeting another limit. The node limit counts parser nodes, three of them the
-  purifier's own, so a `<pre>` holding 8,188 line breaks is accepted and one holding 8,189 is refused. Tests
-  cover both sides of those boundaries (that `<pre>`, and 1,048,576 and 1,048,577 bytes) and pages inside both
-  that meet another limit; the other limits are tested on the refusing side only.
-- Sanitizing large pages in parts was built and reviewed for this release and left out of it: four review
-  rounds found faults in how the parts were joined, the last two after the design had been tightened. Package
-  issue [#58](https://github.com/bowerbird-si/oxshelf/issues/58) tracks it, with the requirements those rounds
-  produced, for its own design and review.
+- The purifier sanitizes a page in one HTML5 call with an explicit `ResourceLimits` budget configured on
+  `laravel-rust-purifier` (`2 MiB` bytes matching `MAX_HTML_BYTES`, `131,072` nodes, `262,144` markup
+  openers, `131,072` total attributes, `128` attributes per tag, and `128` nesting depth; #58). A page over
+  any of them is refused on every write path that sanitizes: the mirror always by default, other writes when
+  content filtering is on (the default; with filtering off, OxShelf stores HTML as given). For a mirrored
+  page that is a run error naming the file, its size in bytes, its approximate node count and the two
+  limits; the node count is approximate because the purifier keeps its own count private and the mirror
+  parses the page itself. The planner gathers the errors of every file across both phases before stopping,
+  so one `--dry-run` lists both pages over the limits as rendered and valid pages pushed over the limits by
+  link rewriting (treating links to failed phase-one files as unresolved). In transport mode (below) the
+  purifier receives the HTML as the transport rewrite serializes it, where a non-breaking space is `&nbsp;`,
+  six bytes instead of two; the mirror reports the bytes it generated, so a page refused only for that
+  reason is reported as meeting another limit. The node limit counts parser nodes, three of them the
+  purifier's own, so a `<pre>` holding `131,068` line breaks is accepted and one holding `131,069` is
+  refused. Tests cover both sides of those boundaries (`2,097,152` and `2,097,153` bytes, `131,072` and
+  `131,073` nodes) and pages inside both that meet another limit.
+- Passing `--skip-oversized` (`Options::with_skip_oversized(true)`, #62) leaves Markdown pages that exceed
+  the HTML sanitizer limits (whether in phase one, phase two, or final real-ID/slug link expansion inside
+  the apply transaction) out of the tree instead of stopping the run. Skipped oversized files are removed
+  from `index.markdown` and recorded in `index.skipped` as `SkipReason::Oversized`, causing the hierarchy
+  and plan to converge cleanly: earlier mirrored copies are removed like deleted files (still honoring
+  `--allow-restricted-removal`), deeper folder `README.md` omissions regenerate folder index pages when
+  sibling pages remain, every link to a skipped oversized page keeps its text and loses its target as
+  `LinkKind::Skipped`, and the report lists each omitted file as `Warning::Oversized(OversizedPage)` with
+  its path, measured byte and node counts, and the limit it met. Non-size errors still fail closed.
+  `Options` is marked `#[non_exhaustive]` with `Default` and builder setters so future options remain
+  semver-compatible.
 - Reads sanitize as 0.3.2 does: one purifier call, through `ContentOptions::prepare` or
   `ContentOptions::sanitize_for_read`, which never writes. Link rewrites after a rename validate the rewritten
   HTML against the sanitizer when content filtering is on and leave a referring page untouched (relying on

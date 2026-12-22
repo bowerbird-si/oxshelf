@@ -48,6 +48,7 @@ revision, no activity, no index update.
 | `--files-url=<url>` | Base URL for links to files that are not Markdown, and for the "Mirrored from" link. |
 | `--images-url=<url>` | Base URL for images. Defaults to `--files-url`. |
 | `--allow-restricted-removal` | Allow the run to remove chapters or pages that have their own permissions ([details](#permissions)). |
+| `--skip-oversized` | Leave pages over the HTML sanitizer limits out of the run and report them instead of stopping the run. |
 | `--dry-run` | Plan and report, write nothing. |
 | `--json` | Print the report as JSON. |
 
@@ -168,7 +169,7 @@ by its alt text. Nothing points at the wrong page. The report lists each one, wi
 | `unmirrored` | A file that is not a page (or an image pointing at a page), and no base URL was given; or a folder without Markdown files. |
 | `outside` | The link leaves the folder, and no base URL takes it. |
 | `root-relative` | The link starts with `/`; the mirror cannot know what it is relative to. |
-| `skipped` | The target is a symbolic link, hidden, or has a name that is not valid UTF-8. |
+| `skipped` | The target is a symbolic link, hidden, has a name that is not valid UTF-8, or was skipped as oversized by `--skip-oversized`. |
 | `anchor` | The heading or anchor is not in the stored page, for example because the sanitizer removed the `id` it named. A link to another page loses the fragment and opens at the top of that page; a `#fragment` on the same page stays as written. |
 | `invalid` | The link could not be parsed safely. |
 
@@ -359,23 +360,36 @@ How it works:
 
 Exceeding a limit stops the run before it writes anything.
 
-The sanitizer can also refuse a page. The run then stops with exit code 1, saves nothing, and names each
-refused file with its reason:
+The sanitizer can also refuse a page. By default the run then stops with exit code 1, saves nothing, and
+names each refused file with its reason:
 
 - the page is too large for the sanitizer. The message gives its size in bytes and, approximately, in
-  HTML nodes, with the limits: 1 MiB and 8,192 nodes. A page within both can still meet another of the
-  sanitizer's limits, such as nesting depth, and the message then says so;
+  HTML nodes, with the limits: 2 MiB (`2,097,152` bytes) and `131,072` nodes (alongside `262,144` markup
+  openers, `131,072` total attributes, `128` attributes per tag, and `128` nesting depth). A page within
+  both bytes and nodes can still meet another of the sanitizer's limits, such as nesting depth, and the
+  message then says so;
 - the sanitizer could not produce a stable version of the page: close any unclosed tags, fix misnested ones,
   and split very long text, tables or raw HTML blocks.
 
-The sanitizer works on a whole page at once and refuses a page over its limits, as OxShelf 0.3 does, in the
-mirror and, when content filtering is on (the default), in the editor and the API. On a page with a task list,
-the sanitizer measures the HTML after an internal rewrite in which a non-breaking space takes six bytes
-(`&nbsp;`) instead of two; if that alone takes the page over 1 MiB, the message reports another limit. Large
-tables reach the node limit long before 1 MiB: every row, cell and run of text is a node. One refused page
-stops the whole run, so run `--dry-run` first: it lists every page over the limits in one pass, including
-pages that cross the limit only after link rewriting. Larger pages are tracked in
-[#58](https://github.com/bowerbird-si/oxshelf/issues/58).
+The sanitizer works on a whole page at once in a single HTML5 pass — in the mirror and, when content
+filtering is on (the default), in the editor, the REST API, and MCP — using an explicit `ResourceLimits`
+budget in `laravel-rust-purifier`. On a page with a task list, the sanitizer measures the HTML after an
+internal rewrite in which a non-breaking space takes six bytes (`&nbsp;`) instead of two; if that alone
+takes the page over 2 MiB, the message reports another limit. One refused page stops the whole run by
+default, so run `--dry-run` first: it lists every page over the limits in one pass, including pages that
+cross the limit only after link rewriting.
+
+To mirror the rest of the folder while leaving pages over the HTML sanitizer limits out, pass
+`--skip-oversized`:
+
+- each oversized page is not created or updated, and an earlier mirrored copy of it is removed like a
+  deleted file (still obeying `--allow-restricted-removal`);
+- the report lists each skipped page as an `oversized` warning with its path, measured byte and node
+  counts, and the limit it met;
+- links to a skipped oversized page keep their text, lose their target, and are reported as `skipped`
+  (just like links to hidden files or symbolic links);
+- non-size errors (invalid YAML front matter, duplicate IDs, unstable HTML, or files over the 2 MiB
+  on-disk Markdown scan limit) still stop the run with exit code 1.
 
 When renaming a page, chapter or book would rewrite links in another page past the sanitizer limits, that
 referring page is left untouched so it stays readable on every surface, while slug history keeps its old

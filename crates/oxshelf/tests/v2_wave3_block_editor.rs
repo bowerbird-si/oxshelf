@@ -4418,9 +4418,9 @@ async fn template_search_and_conversion_keep_visibility_native_source_and_diagno
 async fn large_pages_enforce_write_view_and_html_export_limits_with_rest_fallback() -> Result {
     let wiki = Wiki::new(true).await?;
     let token = wiki.token().await?;
-    let paragraph = format!("<p>{}</p>", "x".repeat(1_048_576 / 2 - 7));
+    let paragraph = format!("<p>{}</p>", "x".repeat(2_097_152 / 2 - 7));
     let bytes = paragraph.repeat(2);
-    let nodes = format!("{}<hr />", "<p>Node marker</p>".repeat(4_094));
+    let nodes = format!("{}<hr />", "<p>Node marker</p>".repeat(65_534));
 
     for (name, at_limit) in [("Byte limit", bytes), ("Node limit", nodes)] {
         let page = wiki.page(name, "wysiwyg", &at_limit, None).await?;
@@ -4506,7 +4506,7 @@ async fn large_pages_rest_uses_legacy_fragment_sanitizing() -> Result {
         .await?;
     let imported = format!(
         "<h2 id='outline'>Outline</h2><pre>{}<script>discard()</script></pre><p>End marker</p>",
-        "x".repeat(1_048_576),
+        "x".repeat(2_097_152),
     );
     oxshelf_core::db::query("UPDATE wave3_entity_page_data SET html=? WHERE page_id=?")
         .bind(&imported)
@@ -4527,7 +4527,7 @@ async fn large_pages_rest_uses_legacy_fragment_sanitizing() -> Result {
     let expected = format!(
         "<h2 id=\"outline\">Outline</h2><pre>{}</pre>{}<p>End marker</p>",
         "x".repeat(first_len),
-        "x".repeat(1_048_576 - first_len),
+        "x".repeat(2_097_152 - first_len),
     );
     assert!(html == expected);
     Ok(())
@@ -6329,14 +6329,10 @@ async fn markdown_mirror_rest_reads_pages_and_rejects_writes() -> Result {
 async fn markdown_mirror_rejects_an_oversized_table_then_exports_a_smaller_table() -> Result {
     let wiki = Wiki::new(true).await?;
     let folder = tempfile::tempdir()?;
-    let headers = format!("|{}\n|{}\n", " Item |".repeat(10), " ---: |".repeat(10));
-    let row = format!(
-        "|{}\n",
-        " [Guide](https://example.test/guide) `Stock marker` |".repeat(10)
-    );
+    // Exceeds the raised 131,072 HTML node budget while staying under the 2 MiB file cap.
     std::fs::write(
         folder.path().join("inventory.md"),
-        format!("{headers}{}", row.repeat(300)),
+        format!("{}\n", "<p>x</p>".repeat(65_535)),
     )?;
     let result = oxshelf_core::mirror::apply::run(
         &wiki.repo,
@@ -6349,12 +6345,12 @@ async fn markdown_mirror_rejects_an_oversized_table_then_exports_a_smaller_table
     let Err(oxshelf_core::mirror::apply::Error::Plan(oxshelf_core::mirror::plan::PlanError::Render(errors))) =
         result
     else {
-        return Err("expected the oversized table to fail mirror rendering".into());
+        return Err("expected the oversized page to fail mirror rendering".into());
     };
     assert!(matches!(
         errors.as_slice(),
         [oxshelf_core::mirror::render::RenderError::TooLarge { path, bytes, nodes }]
-            if path == "inventory.md" && *bytes < 1_048_576 && *nodes > 8_192
+            if path == "inventory.md" && *bytes < 2_097_152 && *nodes > 131_072
     ));
     assert!(
         wiki.repo
@@ -6363,9 +6359,16 @@ async fn markdown_mirror_rejects_an_oversized_table_then_exports_a_smaller_table
             .is_empty()
     );
 
+    // A large 300-row x 10-column table (~15,000+ nodes, over the default 8,192
+    // purifier cap) now mirrors, stores, and reads back byte-for-byte cleanly (#58).
+    let headers = format!("|{}\n|{}\n", " Item |".repeat(10), " ---: |".repeat(10));
+    let row = format!(
+        "|{}\n",
+        " [Guide](https://example.test/guide) `Stock marker` |".repeat(10)
+    );
     std::fs::write(
         folder.path().join("inventory.md"),
-        format!("{headers}{}", row.repeat(100)),
+        format!("{headers}{}", row.repeat(300)),
     )?;
     let report = oxshelf_core::mirror::apply::run(
         &wiki.repo,

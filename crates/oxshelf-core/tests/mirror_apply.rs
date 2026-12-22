@@ -84,10 +84,7 @@ async fn exercise(kind: DbKind) -> Result {
             &actor,
             slug,
             folder.path(),
-            &Options {
-                dry_run: true,
-                ..options.clone()
-            },
+            &options.clone().with_dry_run(true),
         )
         .await?;
         assert_eq!(dry.pages.created, 3);
@@ -173,10 +170,7 @@ async fn assert_empty_folder_claim(
     book: &oxshelf_core::models::Entity,
     folder: &Path,
 ) -> Result {
-    let dry = Options {
-        dry_run: true,
-        ..Options::default()
-    };
+    let dry = Options::default().with_dry_run(true);
     run(repo, actor, &book.slug, folder, &dry).await?;
     assert!(repo.visible_mirror_source(actor, book.key).await?.is_none());
 
@@ -213,10 +207,7 @@ async fn assert_empty_folder_claim(
         .await,
         Err(DomainError::MirroredReadOnly { .. })
     ));
-    let different = Options {
-        id_key: "other-id",
-        ..Options::default()
-    };
+    let different = Options::default().with_id_key("other-id");
     assert!(matches!(
         run(repo, actor, &book.slug, folder, &different).await,
         Err(MirrorError::Usage("--id-key does not match the book's mirror"))
@@ -233,7 +224,7 @@ async fn sqlite() -> Result {
 async fn reference_rewrite_skips_page_that_would_exceed_sanitizer_limit() -> Result {
     use oxshelf_core::entities::SlugHistory;
 
-    const LIMIT: usize = 1_048_576;
+    const LIMIT: usize = 2 * 1024 * 1024;
     let ns = multi_engine::Namespace::create(DbKind::Sqlite).await?;
     let pool = DbPool::connect(ns.kind, ns.url.as_str(), 2).await?;
     let prefix = ns.prefix("reference_limit_")?;
@@ -388,7 +379,7 @@ async fn canonical_doc_referrer_near_limit_is_skipped_on_rename() -> Result {
         entities::SlugHistory,
     };
 
-    const LIMIT: usize = 1_048_576;
+    const LIMIT: usize = 2 * 1024 * 1024;
     let ns = multi_engine::Namespace::create(DbKind::Sqlite).await?;
     let pool = DbPool::connect(ns.kind, ns.url.as_str(), 2).await?;
     let prefix = ns.prefix("canon_ref_lim_")?;
@@ -417,9 +408,10 @@ async fn canonical_doc_referrer_near_limit_is_skipped_on_rename() -> Result {
         .await?;
     let href = format!("/books/{}/page/a", book.entity.slug);
     let link = format!(r#"<p><a href="{href}">A</a></p>"#);
-    // Keep each text node under the 128 KiB block-doc limit while landing
-    // 4 bytes shy of the 1 MiB purifier limit after rendering.
-    let chunk = format!("<p>{}</p>", "x".repeat(100_000));
+    // Keep each text node under the 128 KiB block-doc limit and JSON size under
+    // 2 MiB (using `&amp;` which is 1 byte in JSON and 5 bytes in HTML) while
+    // landing 4 bytes shy of the 2 MiB purifier limit after rendering.
+    let chunk = format!("<p>{}</p>", "&amp;".repeat(20_000));
     let mut raw_html = String::with_capacity(LIMIT);
     raw_html.push_str(&link);
     while raw_html.len() + chunk.len() + 16 < LIMIT - 4 {
@@ -801,17 +793,7 @@ async fn fixture_round_trip(
         Ok::<_, sqlx::Error>((counts, timestamps))
     };
     let empty = snapshot().await?;
-    let dry = run(
-        repo,
-        actor,
-        slug,
-        folder,
-        &Options {
-            dry_run: true,
-            ..options.clone()
-        },
-    )
-    .await?;
+    let dry = run(repo, actor, slug, folder, &options.clone().with_dry_run(true)).await?;
     assert_eq!(dry.chapters.created, 2);
     assert_eq!(snapshot().await?, empty);
     fs::write(folder.join("broken.md"), "---\nid: []\n---\n# Broken")?;
@@ -1085,10 +1067,7 @@ async fn fixture_round_trip(
         actor,
         slug,
         folder,
-        &Options {
-            allow_restricted_removal: true,
-            ..options
-        },
+        &options.with_allow_restricted_removal(true),
     )
     .await?;
     assert_eq!(removed.chapters.removed, 1);
@@ -1180,5 +1159,342 @@ async fn chapter_source_rename_requires_update_permission() -> Result {
         repo.visible_mirror_source(&admin, chapter.key).await?,
         Some(("new".into(), None))
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn skip_oversized_handles_phase_one_phase_two_final_plan_and_folder_readme() -> Result {
+    use oxshelf_core::mirror::{plan::Warning, render::LinkKind};
+
+    const LIMIT: usize = 2 * 1024 * 1024;
+    let pool = DbPool::connect(DbKind::Sqlite, "sqlite::memory:", 1).await?;
+    let prefix = Default::default();
+    schema::migrate_db(&pool, &prefix).await?;
+    let config =
+        OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("APP_URL", "https://wiki.example.test")])?;
+    let repo = Repository::new(pool, prefix).with_auth_options(&config);
+    let actor = repo.user_context(1).await?;
+    let book = repo
+        .create_book(
+            &actor,
+            &ContainerInput {
+                name: "Manual",
+                ..Default::default()
+            },
+        )
+        .await?;
+    let folder = tempfile::tempdir()?;
+    fs::create_dir_all(folder.path().join("long-chapter-for-real-slug/sub"))?;
+    fs::write(
+        folder.path().join("long-chapter-for-real-slug/README.md"),
+        "# A Very Long Chapter Name For Real Slug Allocation\n\nIntro.\n",
+    )?;
+    fs::write(
+        folder.path().join("long-chapter-for-real-slug/sub/child.md"),
+        "# Child\n\nSibling page.\n",
+    )?;
+    // Phase-1 oversized deeper folder README: skipping it must regenerate folder:.../sub.
+    fs::write(
+        folder.path().join("long-chapter-for-real-slug/sub/README.md"),
+        format!("# Deep Readme\n\n<p id=\"r1\">{}</p>\n", "x".repeat(2_097_118)),
+    )?;
+    // Phase-1 oversized by bytes (> 2 MiB HTML, <= 2 MiB on disk).
+    fs::write(
+        folder.path().join("phase1-bytes.md"),
+        format!("# Phase 1 Bytes\n\n<p id=\"b1\">{}</p>\n", "x".repeat(2_097_116)),
+    )?;
+    // Phase-1 oversized by nesting depth (> 128 levels, "other" limit).
+    fs::write(
+        folder.path().join("phase1-depth.md"),
+        format!(
+            "# Phase 1 Depth\n\n<p id=\"d1\">top</p>{}deep{}\n",
+            "<div>".repeat(200),
+            "</div>".repeat(200)
+        ),
+    )?;
+    // Phase-2 oversized: fits phase-1 (< 2 MiB), crosses 2 MiB once links to
+    // guide.md expand to full wiki URLs.
+    let p2_links = r#"<p><a href="guide.md">1</a><a href="guide.md">2</a><a href="guide.md">3</a></p>"#;
+    let p2_pad = LIMIT - (p2_links.len() + "<p></p>".len()) - 4;
+    fs::write(
+        folder.path().join("phase2-links.md"),
+        format!("{p2_links}<p>{}</p>", "y".repeat(p2_pad)),
+    )?;
+    // Apply-time final_plan oversized: chapter without README gets symbolic slug
+    // "new-N" in initial plan, then real slug "a-very-long-chapter-slug-directory"
+    // inside the write transaction, pushing this page across 2 MiB only in final_plan!
+    fs::create_dir_all(folder.path().join("a-very-long-chapter-slug-directory"))?;
+    fs::write(
+        folder.path().join("a-very-long-chapter-slug-directory/note.md"),
+        "# Note\n\nInside chapter.\n",
+    )?;
+    let chapter_link = r#"<p><a href="a-very-long-chapter-slug-directory/">Chapter</a></p>"#;
+    // Symbolic chapter URL: https://wiki.example.test/books/manual/chapter/new-6 (56 B)
+    // Real chapter URL:     https://wiki.example.test/books/manual/chapter/a-very-long-chapter-slug-directory (85 B)
+    // Original href:        a-very-long-chapter-slug-directory/ (35 B)
+    // Expansion in initial: +21 B; expansion in final_plan: +50 B.
+    let fp_pad = LIMIT - (chapter_link.len() + "<p></p>".len()) - 30;
+    fs::write(
+        folder.path().join("final-plan-edge.md"),
+        format!("{chapter_link}<p>{}</p>", "z".repeat(fp_pad)),
+    )?;
+    fs::write(
+        folder.path().join("guide.md"),
+        concat!(
+            "# Guide\n\n",
+            "[Bytes](phase1-bytes.md) ",
+            "[Depth](phase1-depth.md) ",
+            "[SubReadme](long-chapter-for-real-slug/sub/README.md) ",
+            "[SubDir](long-chapter-for-real-slug/sub/) ",
+            "[PhaseTwo](phase2-links.md) ",
+            "[FinalEdge](final-plan-edge.md)\n",
+        ),
+    )?;
+
+    // Default (skip_oversized = false) must fail closed and save nothing.
+    assert!(
+        run(
+            &repo,
+            &actor,
+            &book.entity.slug,
+            folder.path(),
+            &Options::default()
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        repo.list_visible_entities(&actor, EntityType::Page)
+            .await?
+            .is_empty()
+    );
+
+    let skip_opts = Options::default().with_skip_oversized(true);
+    // Dry-run uses symbolic chapter slugs (`new-N`), so `final-plan-edge.md` fits
+    // the initial plan and only overflows once real chapter slugs are allocated.
+    let dry_report = run(
+        &repo,
+        &actor,
+        &book.entity.slug,
+        folder.path(),
+        &skip_opts.clone().with_dry_run(true),
+    )
+    .await?;
+    assert!(
+        !dry_report
+            .warnings
+            .iter()
+            .any(|w| matches!(w, Warning::Oversized(p) if p.path == "final-plan-edge.md")),
+        "final-plan-edge.md must fit the initial symbolic plan so apply exercises the final_plan rollback path"
+    );
+
+    let report = run(&repo, &actor, &book.entity.slug, folder.path(), &skip_opts).await?;
+    // Kept pages: guide.md, long-chapter-for-real-slug/README.md, generated folder page "sub",
+    // long-chapter-for-real-slug/sub/child.md, a-very-long-chapter-slug-directory/note.md = 5 pages.
+    assert_eq!(report.pages.created, 5, "{report}");
+    assert_eq!(report.chapters.created, 2, "{report}");
+
+    let oversized_paths: Vec<(&str, &str)> = report
+        .warnings
+        .iter()
+        .filter_map(|w| match w {
+            Warning::Oversized(p) => Some((p.path.as_str(), p.limit)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        oversized_paths,
+        vec![
+            ("final-plan-edge.md", "bytes"),
+            ("long-chapter-for-real-slug/sub/README.md", "bytes"),
+            ("phase1-bytes.md", "bytes"),
+            ("phase1-depth.md", "other"),
+            ("phase2-links.md", "bytes"),
+        ]
+    );
+    let skipped_links: Vec<&str> = report
+        .unresolved
+        .iter()
+        .filter(|issue| issue.kind == LinkKind::Skipped)
+        .map(|issue| issue.link.as_str())
+        .collect();
+    assert_eq!(
+        skipped_links,
+        vec![
+            "phase1-bytes.md",
+            "phase1-depth.md",
+            "long-chapter-for-real-slug/sub/README.md",
+            "phase2-links.md",
+            "final-plan-edge.md",
+        ]
+    );
+
+    // Check stored guide.md kept link text without href for every skipped page,
+    // and still linked to the regenerated sub folder page.
+    let pages = repo.list_visible_entities(&actor, EntityType::Page).await?;
+    assert_eq!(
+        pages.len(),
+        5,
+        "no orphaned drafts may remain after final_plan rollback"
+    );
+    let guide_row = pages
+        .iter()
+        .find(|row| row.name == "Guide")
+        .ok_or("missing guide")?;
+    let guide_page = repo.page(guide_row.key.id).await?.ok_or("missing guide page")?;
+    for label in ["Bytes", "Depth", "SubReadme", "PhaseTwo", "FinalEdge"] {
+        assert!(
+            guide_page.html.contains(&format!("<a>{label}</a>")),
+            "expected stripped href keeping text for {label} in {}",
+            guide_page.html
+        );
+    }
+    let sub_folder_page = pages
+        .iter()
+        .find(|row| row.name == "sub")
+        .ok_or("missing regenerated folder page sub")?;
+    assert!(
+        guide_page
+            .html
+            .contains(&format!("/link/{}\">SubDir</a>", sub_folder_page.key.id)),
+        "{}",
+        guide_page.html
+    );
+
+    // Second run unchanged must perform zero writes while still reporting skipped pages/links.
+    let repeat = run(&repo, &actor, &book.entity.slug, folder.path(), &skip_opts).await?;
+    assert!(!repeat.has_changes());
+    assert_eq!(repeat.pages.unchanged, 5);
+    assert_eq!(
+        repeat
+            .warnings
+            .iter()
+            .filter(|w| matches!(w, Warning::Oversized(_)))
+            .count(),
+        5
+    );
+    assert_eq!(
+        repeat
+            .unresolved
+            .iter()
+            .filter(|i| i.kind == LinkKind::Skipped)
+            .count(),
+        5
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn skip_oversized_removes_earlier_copies_and_keeps_restricted_guard_and_fatal_errors() -> Result {
+    use oxshelf_core::mirror::{plan::PlanError, render::LinkKind};
+
+    let pool = DbPool::connect(DbKind::Sqlite, "sqlite::memory:", 1).await?;
+    let prefix = Default::default();
+    schema::migrate_db(&pool, &prefix).await?;
+    let repo = Repository::new(pool, prefix);
+    let actor = repo.user_context(1).await?;
+    let book = repo
+        .create_book(
+            &actor,
+            &ContainerInput {
+                name: "Manual",
+                ..Default::default()
+            },
+        )
+        .await?;
+    let folder = tempfile::tempdir()?;
+    fs::write(
+        folder.path().join("guide.md"),
+        "# Guide\n\n[Growing](growing.md) [Restricted](restricted.md)\n",
+    )?;
+    fs::write(folder.path().join("growing.md"), "# Growing\n\nSmall.\n")?;
+    fs::write(folder.path().join("restricted.md"), "# Restricted\n\nSmall.\n")?;
+
+    let first = run(
+        &repo,
+        &actor,
+        &book.entity.slug,
+        folder.path(),
+        &Options::default(),
+    )
+    .await?;
+    assert_eq!(first.pages.created, 3);
+    let pages = repo.list_visible_entities(&actor, EntityType::Page).await?;
+    let restricted_row = pages
+        .iter()
+        .find(|row| row.name == "Restricted")
+        .ok_or("missing restricted page")?;
+    PermissionsUpdater::new(&repo)
+        .update_entity_permissions(
+            &actor,
+            restricted_row.key,
+            &[EntityPermissionRule {
+                role_id: 0,
+                view: false,
+                create: false,
+                update: false,
+                delete: false,
+            }],
+            None,
+        )
+        .await?;
+
+    // Both pages now exceed the nesting depth limit.
+    let too_deep = format!("{}deep{}", "<div>".repeat(200), "</div>".repeat(200));
+    fs::write(folder.path().join("growing.md"), &too_deep)?;
+    fs::write(folder.path().join("restricted.md"), &too_deep)?;
+
+    // Without --allow-restricted-removal, skipping restricted.md must refuse removal and save nothing.
+    let skip_only = Options::default().with_skip_oversized(true);
+    let restricted_err = run(&repo, &actor, &book.entity.slug, folder.path(), &skip_only)
+        .await
+        .expect_err("restricted oversized page must refuse removal");
+    assert!(
+        matches!(restricted_err, MirrorError::Plan(PlanError::Restricted(ref rows)) if rows.len() == 1 && rows[0].source_path == "restricted.md"),
+        "{restricted_err:?}"
+    );
+    assert_eq!(
+        repo.list_visible_entities(&actor, EntityType::Page).await?.len(),
+        3
+    );
+
+    // With --allow-restricted-removal + --skip-oversized, both earlier copies are removed cleanly.
+    let allow_both = Options::default()
+        .with_skip_oversized(true)
+        .with_allow_restricted_removal(true);
+    let removed = run(&repo, &actor, &book.entity.slug, folder.path(), &allow_both).await?;
+    assert_eq!(removed.pages.removed, 2);
+    assert_eq!(removed.pages.updated, 1);
+    assert_eq!(
+        removed
+            .unresolved
+            .iter()
+            .filter(|i| i.kind == LinkKind::Skipped)
+            .count(),
+        2
+    );
+    assert_eq!(
+        repo.list_visible_entities(&actor, EntityType::Page).await?.len(),
+        1
+    );
+
+    // Non-oversized errors (bad YAML, unstable HTML) must still fail closed under --skip-oversized.
+    fs::write(folder.path().join("bad.md"), "---\nid: []\n---\n# Bad")?;
+    let yaml_err = run(&repo, &actor, &book.entity.slug, folder.path(), &allow_both)
+        .await
+        .expect_err("YAML error must fail even with --skip-oversized");
+    let yaml_msg = yaml_err.to_string();
+    assert!(yaml_msg.contains("bad.md"), "{yaml_msg}");
+    assert!(!yaml_msg.contains("growing.md"), "{yaml_msg}");
+    fs::remove_file(folder.path().join("bad.md"))?;
+
+    fs::write(
+        folder.path().join("unstable.md"),
+        format!("<!-- draft -->{}Read.", "\u{feff}".repeat(5)),
+    )?;
+    let unstable_err = run(&repo, &actor, &book.entity.slug, folder.path(), &allow_both)
+        .await
+        .expect_err("unstable HTML must fail even with --skip-oversized");
+    assert!(unstable_err.to_string().contains("unstable.md"), "{unstable_err}");
     Ok(())
 }

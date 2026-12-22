@@ -64,8 +64,8 @@ enum PreparedHtml {
 type AnchorCandidates = BTreeMap<String, Vec<String>>;
 
 const LINK_ATTRIBUTES: &str = "a[href], img[src]";
-const SANITIZER_MAX_BYTES: usize = 1_048_576;
-const SANITIZER_MAX_NODES: usize = 8_192;
+pub(super) const SANITIZER_MAX_BYTES: usize = crate::entities::WIKI_SANITIZER_MAX_BYTES;
+pub(super) const SANITIZER_MAX_NODES: usize = crate::entities::WIKI_SANITIZER_MAX_NODES;
 
 /// Rendering and link configuration errors.
 ///
@@ -87,12 +87,16 @@ pub enum RenderError {
     ///
     /// ~~~
     /// let _ = oxshelf_core::mirror::render::RenderError::TooLarge {
-    ///     path: "guide.md".into(), bytes: 1_048_577, nodes: 5,
+    ///     path: "guide.md".into(), bytes: 2_097_153, nodes: 5,
     /// };
     /// ~~~
     #[error(
-        "{path}: too large for the HTML sanitizer: {} bytes (limit 1,048,576) and about {} HTML nodes (limit 8,192){}",
-        grouped(*.bytes), grouped(*.nodes), other_limit(*.bytes, *.nodes)
+        "{path}: too large for the HTML sanitizer: {} bytes (limit {}) and about {} HTML nodes (limit {}){}",
+        grouped(*.bytes),
+        grouped(SANITIZER_MAX_BYTES),
+        grouped(*.nodes),
+        grouped(SANITIZER_MAX_NODES),
+        other_limit(*.bytes, *.nodes)
     )]
     TooLarge {
         /// Source path relative to the mirror root.
@@ -288,7 +292,7 @@ fn surviving_anchors(html: &str, candidates: AnchorCandidates) -> Anchors {
         .collect()
 }
 
-fn grouped(value: usize) -> String {
+pub(super) fn grouped(value: usize) -> String {
     let digits = value.to_string();
     let mut formatted = String::new();
     for (index, digit) in digits.bytes().enumerate() {
@@ -300,7 +304,7 @@ fn grouped(value: usize) -> String {
     formatted
 }
 
-fn other_limit(bytes: usize, nodes: usize) -> &'static str {
+pub(super) fn other_limit(bytes: usize, nodes: usize) -> &'static str {
     if bytes <= SANITIZER_MAX_BYTES && nodes <= SANITIZER_MAX_NODES {
         "; another sanitizer limit, such as nesting depth, was reached"
     } else {
@@ -886,29 +890,30 @@ mod tests {
         let error = clean_html("guide.md", &above_limit).expect_err("page exceeds the byte limit");
         assert!(matches!(
             &error,
-            RenderError::TooLarge { path, bytes: 1_048_577, nodes: 6 } if path == "guide.md"
+            RenderError::TooLarge { path, bytes: 2_097_153, nodes: 6 } if path == "guide.md"
         ));
         assert_eq!(
             error.to_string(),
-            "guide.md: too large for the HTML sanitizer: 1,048,577 bytes (limit 1,048,576) and about 6 HTML nodes (limit 8,192)"
+            "guide.md: too large for the HTML sanitizer: 2,097,153 bytes (limit 2,097,152) and about 6 HTML nodes (limit 131,072)"
         );
     }
 
     #[test]
     fn purification_reports_the_node_limit() {
         // The text runs count as nodes, as do the document, context and fragment root.
-        let below_limit = "<p>x</p>".repeat(4_094);
+        let pairs = (SANITIZER_MAX_NODES - 4) / 2;
+        let below_limit = "<p>x</p>".repeat(pairs);
         assert!(clean_html("inventory.md", &below_limit).is_ok());
 
         let above_limit = format!("{below_limit}<p>x</p>");
         let error = clean_html("inventory.md", &above_limit).expect_err("page exceeds the node limit");
         assert!(matches!(
             &error,
-            RenderError::TooLarge { path, bytes: 32_760, nodes: 8_193 } if path == "inventory.md"
+            RenderError::TooLarge { path, bytes: 524_280, nodes: 131_073 } if path == "inventory.md"
         ));
         assert_eq!(
             error.to_string(),
-            "inventory.md: too large for the HTML sanitizer: 32,760 bytes (limit 1,048,576) and about 8,193 HTML nodes (limit 8,192)"
+            "inventory.md: too large for the HTML sanitizer: 524,280 bytes (limit 2,097,152) and about 131,073 HTML nodes (limit 131,072)"
         );
     }
 
@@ -926,14 +931,14 @@ mod tests {
         ));
         assert_eq!(
             error.to_string(),
-            "guide.md: too large for the HTML sanitizer: 2,817 bytes (limit 1,048,576) and about 260 HTML nodes (limit 8,192); another sanitizer limit, such as nesting depth, was reached"
+            "guide.md: too large for the HTML sanitizer: 2,817 bytes (limit 2,097,152) and about 260 HTML nodes (limit 131,072); another sanitizer limit, such as nesting depth, was reached"
         );
     }
 
     #[test]
     fn purification_reports_markup_and_attribute_limits() {
         for html in [
-            "<b></b>".repeat(4_097),
+            "</b>".repeat(crate::entities::WIKI_SANITIZER_MAX_MARKUP + 1),
             format!("<p{}>Note</p>", " title='a'".repeat(129)),
         ] {
             let error = clean_html("guide.md", &html).expect_err("page exceeds another sanitizer limit");
@@ -1110,11 +1115,11 @@ mod tests {
                 &mut LinkReport::default(),
             )
         };
-        let html = render(1_000)?;
-        assert_eq!(html.matches("<p>Paragraph.</p>").count(), 1_000);
+        let html = render(4_300)?;
+        assert_eq!(html.matches("<p>Paragraph.</p>").count(), 4_300);
         assert!(html.contains("<td>cell</td>"));
         assert!(matches!(
-            render(4_300),
+            render(66_000),
             Err(RenderError::TooLarge { path, nodes, .. })
                 if path == "inventory.md" && nodes > SANITIZER_MAX_NODES
         ));

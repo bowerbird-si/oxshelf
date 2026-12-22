@@ -1,6 +1,9 @@
 //! Plans a folder mirror and applies it under the shared domain lock.
 
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+};
 
 use serde_json::json;
 use sqlx::AssertSqlSafe;
@@ -31,10 +34,13 @@ use crate::{
 ///
 /// ```
 /// use oxshelf_core::mirror::apply::Options;
-/// let options = Options { dry_run: true, ..Options::default() };
+/// let options = Options::default().with_dry_run(true).with_skip_oversized(true);
 /// assert_eq!(options.id_key, "id");
+/// assert!(options.dry_run);
+/// assert!(options.skip_oversized);
 /// ```
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Options<'a> {
     /// Front matter key used for stable file identity.
     pub id_key: &'a str,
@@ -46,6 +52,8 @@ pub struct Options<'a> {
     pub allow_restricted_removal: bool,
     /// Compute the plan without claiming the book or writing any content.
     pub dry_run: bool,
+    /// Leave pages over the HTML sanitizer limits out of the run and report them.
+    pub skip_oversized: bool,
 }
 
 impl Default for Options<'_> {
@@ -56,7 +64,64 @@ impl Default for Options<'_> {
             images_url: None,
             allow_restricted_removal: false,
             dry_run: false,
+            skip_oversized: false,
         }
+    }
+}
+
+impl<'a> Options<'a> {
+    /// Returns default mirror options.
+    ///
+    /// ```
+    /// use oxshelf_core::mirror::apply::Options;
+    /// let options = Options::new();
+    /// assert_eq!(options.id_key, "id");
+    /// assert!(!options.skip_oversized);
+    /// ```
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the front matter key used for stable file identity.
+    #[must_use]
+    pub fn with_id_key(mut self, id_key: &'a str) -> Self {
+        self.id_key = id_key;
+        self
+    }
+
+    /// Sets the optional base URL for links to non-Markdown files.
+    #[must_use]
+    pub fn with_files_url(mut self, files_url: Option<&'a str>) -> Self {
+        self.files_url = files_url;
+        self
+    }
+
+    /// Sets the optional base URL for images, falling back to the file base.
+    #[must_use]
+    pub fn with_images_url(mut self, images_url: Option<&'a str>) -> Self {
+        self.images_url = images_url;
+        self
+    }
+
+    /// Explicitly allows removal of items with direct permission rules.
+    #[must_use]
+    pub fn with_allow_restricted_removal(mut self, allow: bool) -> Self {
+        self.allow_restricted_removal = allow;
+        self
+    }
+
+    /// Computes the plan without claiming the book or writing any content.
+    #[must_use]
+    pub fn with_dry_run(mut self, dry_run: bool) -> Self {
+        self.dry_run = dry_run;
+        self
+    }
+
+    /// Leaves pages over the HTML sanitizer limits out of the run instead of stopping it.
+    #[must_use]
+    pub fn with_skip_oversized(mut self, skip_oversized: bool) -> Self {
+        self.skip_oversized = skip_oversized;
+        self
     }
 }
 
@@ -149,33 +214,59 @@ async fn run_before_apply(
         snapshot.commit().await?;
         state
     };
-    let index = scan::scan(folder)?;
-    let (tree, mut problems) = hierarchy::build_partial(&index, options.id_key);
-    let desired = Desired::new(&index, &tree, &bases);
+    let mut index = scan::scan(folder)?;
+    let mut oversized = BTreeMap::new();
+    let (mut tree, mut problems) =
+        prepare_tree(&mut index, options.id_key, options.skip_oversized, &mut oversized);
     let root = repo
         .app_base_url
         .as_ref()
         .map_or("", |url| url.as_str().trim_end_matches('/'));
     let page_url = |id| format!("{root}/link/{id}");
-    let build_plan = |state: &MirrorState, allow_restricted: bool| {
-        plan::build(desired, &state.live, allow_restricted, |kind, id, _| match kind {
-            Kind::Page => page_url(id),
-            Kind::Chapter => {
-                let slug = state.slugs.get(&id).map_or_else(|| id.to_string(), Clone::clone);
-                format!("{root}/books/{}/chapter/{slug}", state.book_slug)
-            }
-        })
-    };
     if !problems.is_empty() {
         // Still run phase-two link rewriting on valid files so one run lists
         // pages pushed over sanitizer limits by link rewriting too, treating
         // links to failed phase-one files as unresolved.
-        if let Err(plan::PlanError::Render(render_errors)) = build_plan(&observed, true) {
-            problems.extend(render_errors.into_iter().map(hierarchy::Problem::Render));
+        let desired = Desired::new(&index, &tree, &bases);
+        if let Err(plan::PlanError::Render(render_errors)) = plan::build_with_oversized(
+            desired,
+            &observed.live,
+            true,
+            &oversized,
+            |kind, id, _| match kind {
+                Kind::Page => page_url(id),
+                Kind::Chapter => {
+                    let slug = observed
+                        .slugs
+                        .get(&id)
+                        .map_or_else(|| id.to_string(), Clone::clone);
+                    format!("{root}/books/{}/chapter/{slug}", observed.book_slug)
+                }
+            },
+        ) {
+            problems.extend(
+                render_errors
+                    .into_iter()
+                    .filter(|err| {
+                        !options.skip_oversized
+                            || oversized_from_render_error(err)
+                                .is_none_or(|page| !index.markdown.contains_key(&page.path))
+                    })
+                    .map(hierarchy::Problem::Render),
+            );
         }
         return Err(Error::Hierarchy(hierarchy::HierarchyError::new(problems)));
     }
-    let mut initial = build_plan(&observed, options.allow_restricted_removal)?;
+    let mut initial = plan_converging(
+        &mut index,
+        &mut tree,
+        options.id_key,
+        &bases,
+        root,
+        &observed,
+        options,
+        &mut oversized,
+    )?;
     if options.dry_run {
         initial.describe_preview();
     }
@@ -186,235 +277,397 @@ async fn run_before_apply(
     before_apply.await?;
     let mut repo = repo.clone();
     repo.mirror_write = true;
-    let mut tx = repo.begin_domain().await?;
-    let actor = repo.user_context_on(&mut tx, actor.id()).await?;
-    let current = load_state(&repo, &mut tx, &actor, book_slug, options.id_key).await?;
-    if current != observed {
-        initial = build_plan(&current, options.allow_restricted_removal)?;
-        if is_unchanged(&current, &initial) {
-            tx.rollback().await?;
-            return Ok(initial.report);
+    let mut observed = Some(observed);
+    let mut replan_needed = false;
+    loop {
+        let mut tx = repo.begin_domain().await?;
+        let actor = repo.user_context_on(&mut tx, actor.id()).await?;
+        let current = load_state(&repo, &mut tx, &actor, book_slug, options.id_key).await?;
+        let stale = replan_needed || observed.take().is_none_or(|obs| current != obs);
+        if stale {
+            initial = plan_converging(
+                &mut index,
+                &mut tree,
+                options.id_key,
+                &bases,
+                root,
+                &current,
+                options,
+                &mut oversized,
+            )?;
+            if is_unchanged(&current, &initial) {
+                tx.rollback().await?;
+                return Ok(initial.report);
+            }
         }
-    }
-    drop(observed);
-    let MirrorState {
-        book_slug,
-        mirror,
-        records,
-        live,
-        mut slugs,
-    } = current;
-    let book_id = live.book;
-    let chapter_url = |slug| format!("{root}/books/{book_slug}/chapter/{slug}");
-    let claimed = mirror.is_none();
-    let mirror_id = match mirror {
-        Some(claim) => claim.id,
-        None => store::insert_mirror(&mut tx, &repo.prefix, book_id, options.id_key).await?,
-    };
-    let mut ids = HashMap::new();
-    let mut activities = Vec::new();
-    for entry in initial.entries.iter().filter(|e| e.record.kind == Kind::Chapter) {
-        let id = stage_chapter(&repo, &mut tx, &actor, book_id, entry, &mut activities).await?;
-        let chapter = repo
-            .lock_entity(&mut tx, EntityKey::new(id, EntityType::Chapter))
-            .await?;
-        ids.insert(entry.entity, id);
-        slugs.insert(entry.entity, chapter.slug);
-    }
-    for entry in initial
-        .entries
-        .iter()
-        .filter(|e| e.record.kind == Kind::Page && e.action == Action::Create)
-    {
-        let chapter = resolve_optional(entry.fields.placement.chapter, &ids)?;
-        let parent = repo.lock_parent(&mut tx, book_id, chapter).await?;
-        let access = PermissionApplicator::new(&repo, &actor);
-        access.require(&mut tx, &parent, Permission::View).await?;
-        access.require(&mut tx, &parent, Permission::PageCreate).await?;
-        let id = repo
-            .insert_page_draft_on(&mut tx, &actor, (book_id, chapter), ("", ""))
-            .await?;
-        ids.insert(entry.entity, id);
-    }
-    let final_plan = plan::build(
-        desired,
-        &live,
-        options.allow_restricted_removal,
-        |kind, id, _| match kind {
-            Kind::Page => page_url(ids.get(&id).copied().map_or(id, EntityId::Existing)),
-            Kind::Chapter => chapter_url(slugs.get(&id).map_or_else(|| id.to_string(), Clone::clone)),
-        },
-    )?;
-    let mut events = Vec::new();
-    for entry in final_plan
-        .entries
-        .iter()
-        .filter(|e| e.record.kind == Kind::Page && e.action != Action::Unchanged)
-    {
-        let key = entry_key(entry, &ids)?;
-        let before = repo.lock_entity(&mut tx, key).await?;
-        if entry.action != Action::Create {
-            repo.require_page_hierarchy_on(&mut tx, &actor, key.id).await?;
+        let MirrorState {
+            book_slug,
+            mirror,
+            records,
+            live,
+            mut slugs,
+        } = current;
+        let book_id = live.book;
+        let chapter_url = |slug| format!("{root}/books/{book_slug}/chapter/{slug}");
+        let claimed = mirror.is_none();
+        let mirror_id = match mirror {
+            Some(claim) => claim.id,
+            None => store::insert_mirror(&mut tx, &repo.prefix, book_id, options.id_key).await?,
+        };
+        let mut ids = HashMap::new();
+        let mut activities = Vec::new();
+        for entry in initial.entries.iter().filter(|e| e.record.kind == Kind::Chapter) {
+            let id = stage_chapter(&repo, &mut tx, &actor, book_id, entry, &mut activities).await?;
+            let chapter = repo
+                .lock_entity(&mut tx, EntityKey::new(id, EntityType::Chapter))
+                .await?;
+            ids.insert(entry.entity, id);
+            slugs.insert(entry.entity, chapter.slug);
+        }
+        for entry in initial
+            .entries
+            .iter()
+            .filter(|e| e.record.kind == Kind::Page && e.action == Action::Create)
+        {
+            let chapter = resolve_optional(entry.fields.placement.chapter, &ids)?;
+            let parent = repo.lock_parent(&mut tx, book_id, chapter).await?;
             let access = PermissionApplicator::new(&repo, &actor);
-            access.require(&mut tx, &before, Permission::View).await?;
-            access.require(&mut tx, &before, Permission::Update).await?;
-            let changes_container = has(entry, Field::Book) || has(entry, Field::Chapter);
-            if changes_container || has(entry, Field::Parent) {
-                let descendants = repo.page_descendants_on(&mut tx, key.id).await?;
-                if !repo.can_reparent_all(&mut tx, &actor, &descendants).await? {
-                    return Err(DomainError::Forbidden.into());
+            access.require(&mut tx, &parent, Permission::View).await?;
+            access.require(&mut tx, &parent, Permission::PageCreate).await?;
+            let id = repo
+                .insert_page_draft_on(&mut tx, &actor, (book_id, chapter), ("", ""))
+                .await?;
+            ids.insert(entry.entity, id);
+        }
+        let desired = Desired::new(&index, &tree, &bases);
+        let final_plan = match plan::build_with_oversized(
+            desired,
+            &live,
+            options.allow_restricted_removal,
+            &oversized,
+            |kind, id, _| match kind {
+                Kind::Page => page_url(ids.get(&id).copied().map_or(id, EntityId::Existing)),
+                Kind::Chapter => chapter_url(slugs.get(&id).map_or_else(|| id.to_string(), Clone::clone)),
+            },
+        ) {
+            Ok(plan) => plan,
+            Err(plan::PlanError::Render(render_errors)) if options.skip_oversized => {
+                let (newly_oversized, fatal) = partition_render_errors(&index, render_errors);
+                if !fatal.is_empty() {
+                    return Err(Error::Plan(plan::PlanError::Render(fatal)));
+                }
+                tx.rollback().await?;
+                if !skip_oversized_paths(&mut index, &mut oversized, newly_oversized) {
+                    return Err(Error::Plan(plan::PlanError::Render(fatal)));
+                }
+                let (next_tree, problems) = prepare_tree(&mut index, options.id_key, true, &mut oversized);
+                if !problems.is_empty() {
+                    return Err(Error::Hierarchy(hierarchy::HierarchyError::new(problems)));
+                }
+                tree = next_tree;
+                replan_needed = true;
+                continue;
+            }
+            Err(error) => return Err(Error::Plan(error)),
+        };
+        let mut events = Vec::new();
+        for entry in final_plan
+            .entries
+            .iter()
+            .filter(|e| e.record.kind == Kind::Page && e.action != Action::Unchanged)
+        {
+            let key = entry_key(entry, &ids)?;
+            let before = repo.lock_entity(&mut tx, key).await?;
+            if entry.action != Action::Create {
+                repo.require_page_hierarchy_on(&mut tx, &actor, key.id).await?;
+                let access = PermissionApplicator::new(&repo, &actor);
+                access.require(&mut tx, &before, Permission::View).await?;
+                access.require(&mut tx, &before, Permission::Update).await?;
+                let changes_container = has(entry, Field::Book) || has(entry, Field::Chapter);
+                if changes_container || has(entry, Field::Parent) {
+                    let descendants = repo.page_descendants_on(&mut tx, key.id).await?;
+                    if !repo.can_reparent_all(&mut tx, &actor, &descendants).await? {
+                        return Err(DomainError::Forbidden.into());
+                    }
+                }
+                if changes_container {
+                    access.require(&mut tx, &before, Permission::Delete).await?;
+                    let parent = repo
+                        .lock_parent(
+                            &mut tx,
+                            book_id,
+                            resolve_optional(entry.fields.placement.chapter, &ids)?,
+                        )
+                        .await?;
+                    access.require(&mut tx, &parent, Permission::View).await?;
+                    access.require(&mut tx, &parent, Permission::PageCreate).await?;
                 }
             }
-            if changes_container {
-                access.require(&mut tx, &before, Permission::Delete).await?;
-                let parent = repo
-                    .lock_parent(
+            let summary = format!("Mirrored from {}", entry.record.source_path);
+            if has(entry, Field::Name) || has(entry, Field::Html) {
+                let input = PageInput {
+                    name: Some(&entry.fields.name),
+                    html: Some(&entry.fields.html),
+                    markdown: Some(""),
+                    editor: Some("wysiwyg"),
+                    summary: Some(&summary),
+                    ..Default::default()
+                };
+                let page = repo.page_on(&mut tx, key.id).await?;
+                let activity = if entry.action == Action::Create {
+                    repo.publish_on(
                         &mut tx,
-                        book_id,
-                        resolve_optional(entry.fields.placement.chapter, &ids)?,
+                        &actor,
+                        page,
+                        &input,
+                        Some(entry.fields.placement.priority),
                     )
-                    .await?;
-                access.require(&mut tx, &parent, Permission::View).await?;
-                access.require(&mut tx, &parent, Permission::PageCreate).await?;
+                    .await?
+                    .1
+                } else {
+                    repo.write_mirror_version(&mut tx, &actor, page, &input).await?
+                };
+                activities.push(activity);
+            }
+            events.push((entry, before));
+        }
+        // Clear old parent edges first so a tree rearrangement cannot form a temporary cycle.
+        for (entry, row) in &events {
+            if entry.action != Action::Create && has(entry, Field::Parent) {
+                repo.reparent_page_on(&mut tx, row.key.id, None).await?;
             }
         }
-        let summary = format!("Mirrored from {}", entry.record.source_path);
-        if has(entry, Field::Name) || has(entry, Field::Html) {
-            let input = PageInput {
-                name: Some(&entry.fields.name),
-                html: Some(&entry.fields.html),
-                markdown: Some(""),
-                editor: Some("wysiwyg"),
-                summary: Some(&summary),
-                ..Default::default()
-            };
-            let page = repo.page_on(&mut tx, key.id).await?;
-            let activity = if entry.action == Action::Create {
-                repo.publish_on(
+        for (entry, row) in &events {
+            let placement = &entry.fields.placement;
+            let chapter = resolve_optional(placement.chapter, &ids)?;
+            let parent = resolve_optional(placement.parent, &ids)?;
+            if let Some(parent) = parent.filter(|_| has(entry, Field::Parent)) {
+                repo.require_graph_page_on(&mut tx, &actor, parent).await?;
+                let target = repo
+                    .lock_entity(&mut tx, EntityKey::new(parent, EntityType::Page))
+                    .await?;
+                let access = PermissionApplicator::new(&repo, &actor);
+                access.require(&mut tx, &target, Permission::View).await?;
+                access.require(&mut tx, &target, Permission::Update).await?;
+                repo.reparent_page_on(&mut tx, row.key.id, Some(parent)).await?;
+            }
+            if entry.action != Action::Create
+                && (has(entry, Field::Book) || has(entry, Field::Chapter) || has(entry, Field::Priority))
+            {
+                let current = repo.lock_entity(&mut tx, row.key).await?;
+                repo.move_row(
                     &mut tx,
                     &actor,
-                    page,
-                    &input,
-                    Some(entry.fields.placement.priority),
+                    &current,
+                    book_id,
+                    chapter,
+                    Some(placement.priority),
                 )
-                .await?
-                .1
-            } else {
-                repo.write_mirror_version(&mut tx, &actor, page, &input).await?
-            };
-            activities.push(activity);
-        }
-        events.push((entry, before));
-    }
-    // Clear old parent edges first so a tree rearrangement cannot form a temporary cycle.
-    for (entry, row) in &events {
-        if entry.action != Action::Create && has(entry, Field::Parent) {
-            repo.reparent_page_on(&mut tx, row.key.id, None).await?;
-        }
-    }
-    for (entry, row) in &events {
-        let placement = &entry.fields.placement;
-        let chapter = resolve_optional(placement.chapter, &ids)?;
-        let parent = resolve_optional(placement.parent, &ids)?;
-        if let Some(parent) = parent.filter(|_| has(entry, Field::Parent)) {
-            repo.require_graph_page_on(&mut tx, &actor, parent).await?;
-            let target = repo
-                .lock_entity(&mut tx, EntityKey::new(parent, EntityType::Page))
                 .await?;
-            let access = PermissionApplicator::new(&repo, &actor);
-            access.require(&mut tx, &target, Permission::View).await?;
-            access.require(&mut tx, &target, Permission::Update).await?;
-            repo.reparent_page_on(&mut tx, row.key.id, Some(parent)).await?;
+            }
+            if entry.action != Action::Create
+                && (has(entry, Field::Book) || has(entry, Field::Chapter) || has(entry, Field::Parent))
+            {
+                JointPermissionBuilder::new(&repo)
+                    .rebuild(&mut tx, Some(row.key), None)
+                    .await?;
+                activities.push(
+                    repo.record_activity(&mut tx, actor.id(), "page_move", row.key, "")
+                        .await?,
+                );
+            }
+            if has(entry, Field::Tags) && (entry.action != Action::Create || !entry.fields.tags.is_empty()) {
+                repo.save_entity_tags(&mut tx, row.key, Some(&entry.fields.tags))
+                    .await?;
+            }
+            if has(entry, Field::Status) && (entry.action != Action::Create || entry.fields.status.is_some())
+            {
+                repo.write_page_status_on(&mut tx, &actor, row.key.id, entry.fields.status)
+                    .await?;
+            }
+            if has(entry, Field::FrontMatter)
+                && (entry.action != Action::Create || entry.fields.front_matter != json!({}))
+            {
+                repo.write_page_frontmatter_on(&mut tx, row.key.id, Some(&entry.fields.front_matter))
+                    .await?;
+            }
         }
-        if entry.action != Action::Create
-            && (has(entry, Field::Book) || has(entry, Field::Chapter) || has(entry, Field::Priority))
-        {
-            let current = repo.lock_entity(&mut tx, row.key).await?;
-            repo.move_row(
-                &mut tx,
-                &actor,
-                &current,
-                book_id,
-                chapter,
-                Some(placement.priority),
-            )
-            .await?;
-        }
-        if entry.action != Action::Create
-            && (has(entry, Field::Book) || has(entry, Field::Chapter) || has(entry, Field::Parent))
-        {
-            JointPermissionBuilder::new(&repo)
-                .rebuild(&mut tx, Some(row.key), None)
-                .await?;
-            activities.push(
-                repo.record_activity(&mut tx, actor.id(), "page_move", row.key, "")
-                    .await?,
-            );
-        }
-        if has(entry, Field::Tags) && (entry.action != Action::Create || !entry.fields.tags.is_empty()) {
-            repo.save_entity_tags(&mut tx, row.key, Some(&entry.fields.tags))
-                .await?;
-        }
-        if has(entry, Field::Status) && (entry.action != Action::Create || entry.fields.status.is_some()) {
-            repo.write_page_status_on(&mut tx, &actor, row.key.id, entry.fields.status)
-                .await?;
-        }
-        if has(entry, Field::FrontMatter)
-            && (entry.action != Action::Create || entry.fields.front_matter != json!({}))
-        {
-            repo.write_page_frontmatter_on(&mut tx, row.key.id, Some(&entry.fields.front_matter))
-                .await?;
-        }
-    }
-    remove(
-        &repo,
-        &mut tx,
-        &actor,
-        mirror_id,
-        &records,
-        &final_plan,
-        &mut activities,
-    )
-    .await?;
-    let mut by_key: HashMap<_, _> = records.iter().map(|record| (record.entity, record)).collect();
-    for entry in &final_plan.entries {
-        let key = entry_key(entry, &ids)?;
-        let record = MirrorEntry {
+        remove(
+            &repo,
+            &mut tx,
+            &actor,
             mirror_id,
-            identity_hash: store::identity_hash(&entry.record.identity),
-            identity: entry.record.identity.clone(),
-            entity: key,
-            source_path: entry.record.source_path.clone(),
-            source_url: entry.fields.source_url.clone(),
-            source_hash: entry.record.source_hash.map(hex::encode),
-        };
-        match by_key.remove(&key) {
-            Some(old) if old != &record => {
-                store::update_entry(&mut tx, &repo.prefix, &old.identity_hash, &record).await?
+            &records,
+            &final_plan,
+            &mut activities,
+        )
+        .await?;
+        let mut by_key: HashMap<_, _> = records.iter().map(|record| (record.entity, record)).collect();
+        for entry in &final_plan.entries {
+            let key = entry_key(entry, &ids)?;
+            let record = MirrorEntry {
+                mirror_id,
+                identity_hash: store::identity_hash(&entry.record.identity),
+                identity: entry.record.identity.clone(),
+                entity: key,
+                source_path: entry.record.source_path.clone(),
+                source_url: entry.fields.source_url.clone(),
+                source_hash: entry.record.source_hash.map(hex::encode),
+            };
+            match by_key.remove(&key) {
+                Some(old) if old != &record => {
+                    store::update_entry(&mut tx, &repo.prefix, &old.identity_hash, &record).await?
+                }
+                None => store::insert_entry(&mut tx, &repo.prefix, &record).await?,
+                _ => {}
             }
-            None => store::insert_entry(&mut tx, &repo.prefix, &record).await?,
-            _ => {}
         }
+        for (entry, before) in &events {
+            if entry.action == Action::Create {
+                repo.emit_entity_event(&mut tx, EntityEvent::Published(before.key))
+                    .await?;
+            } else {
+                if has(entry, Field::Book) || has(entry, Field::Chapter) || has(entry, Field::Parent) {
+                    repo.emit_entity_event(&mut tx, EntityEvent::Moved(before))
+                        .await?;
+                }
+                if has(entry, Field::Name) || has(entry, Field::Html) {
+                    repo.emit_entity_event(&mut tx, EntityEvent::Updated(before))
+                        .await?;
+                }
+            }
+        }
+        repo.commit_with_activities(tx, activities.iter()).await?;
+        let mut report = final_plan.report;
+        report.claimed = claimed;
+        return Ok(report);
     }
-    for (entry, before) in &events {
-        if entry.action == Action::Create {
-            repo.emit_entity_event(&mut tx, EntityEvent::Published(before.key))
-                .await?;
+}
+
+fn oversized_from_render_error(error: &render::RenderError) -> Option<plan::OversizedPage> {
+    match error {
+        render::RenderError::TooLarge { path, bytes, nodes } => {
+            Some(plan::OversizedPage::from_measured(path.clone(), *bytes, *nodes))
+        }
+        render::RenderError::HtmlLimit(path) => Some(plan::OversizedPage::from_html_limit(
+            path.clone(),
+            scan::MAX_HTML_BYTES,
+        )),
+        _ => None,
+    }
+}
+
+fn partition_render_errors(
+    index: &scan::FolderIndex,
+    errors: Vec<render::RenderError>,
+) -> (Vec<plan::OversizedPage>, Vec<render::RenderError>) {
+    let mut newly_oversized = Vec::new();
+    let mut fatal = Vec::new();
+    for err in errors {
+        if let Some(page) = oversized_from_render_error(&err)
+            && index.markdown.contains_key(&page.path)
+        {
+            newly_oversized.push(page);
         } else {
-            if has(entry, Field::Book) || has(entry, Field::Chapter) || has(entry, Field::Parent) {
-                repo.emit_entity_event(&mut tx, EntityEvent::Moved(before))
-                    .await?;
-            }
-            if has(entry, Field::Name) || has(entry, Field::Html) {
-                repo.emit_entity_event(&mut tx, EntityEvent::Updated(before))
-                    .await?;
-            }
+            fatal.push(err);
         }
     }
-    repo.commit_with_activities(tx, activities.iter()).await?;
-    let mut report = final_plan.report;
-    report.claimed = claimed;
-    Ok(report)
+    (newly_oversized, fatal)
+}
+
+fn skip_oversized_paths(
+    index: &mut scan::FolderIndex,
+    oversized: &mut BTreeMap<String, plan::OversizedPage>,
+    pages: Vec<plan::OversizedPage>,
+) -> bool {
+    let mut removed_any = false;
+    for page in pages {
+        if index.markdown.remove(&page.path).is_some() {
+            index
+                .skipped
+                .insert(page.path.as_bytes().to_vec(), scan::SkipReason::Oversized);
+            oversized.insert(page.path.clone(), page);
+            removed_any = true;
+        }
+    }
+    removed_any
+}
+
+fn prepare_tree(
+    index: &mut scan::FolderIndex,
+    id_key: &str,
+    skip_oversized: bool,
+    oversized: &mut BTreeMap<String, plan::OversizedPage>,
+) -> (hierarchy::Tree, Vec<hierarchy::Problem>) {
+    loop {
+        let (tree, problems) = hierarchy::build_partial(index, id_key);
+        if !skip_oversized || problems.is_empty() {
+            return (tree, problems);
+        }
+        let mut newly_oversized = Vec::new();
+        let mut fatal = Vec::new();
+        for problem in problems {
+            if let hierarchy::Problem::Render(ref render_error) = problem
+                && let Some(page) = oversized_from_render_error(render_error)
+                && index.markdown.contains_key(&page.path)
+            {
+                newly_oversized.push(page);
+            } else {
+                fatal.push(problem);
+            }
+        }
+        if newly_oversized.is_empty() {
+            return (tree, fatal);
+        }
+        skip_oversized_paths(index, oversized, newly_oversized);
+        if !fatal.is_empty() {
+            return (tree, fatal);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_converging(
+    index: &mut scan::FolderIndex,
+    tree: &mut hierarchy::Tree,
+    id_key: &str,
+    bases: &BaseUrls,
+    root: &str,
+    state: &MirrorState,
+    options: &Options<'_>,
+    oversized: &mut BTreeMap<String, plan::OversizedPage>,
+) -> Result<plan::Plan, Error> {
+    loop {
+        let desired = Desired::new(index, tree, bases);
+        let result = plan::build_with_oversized(
+            desired,
+            &state.live,
+            options.allow_restricted_removal,
+            oversized,
+            |kind, id, _| match kind {
+                Kind::Page => format!("{root}/link/{id}"),
+                Kind::Chapter => {
+                    let slug = state.slugs.get(&id).map_or_else(|| id.to_string(), Clone::clone);
+                    format!("{root}/books/{}/chapter/{slug}", state.book_slug)
+                }
+            },
+        );
+        match result {
+            Ok(plan) => return Ok(plan),
+            Err(plan::PlanError::Render(render_errors)) if options.skip_oversized => {
+                let (newly_oversized, fatal) = partition_render_errors(index, render_errors);
+                if !fatal.is_empty() || !skip_oversized_paths(index, oversized, newly_oversized) {
+                    return Err(Error::Plan(plan::PlanError::Render(fatal)));
+                }
+                let (next_tree, problems) = prepare_tree(index, id_key, true, oversized);
+                if !problems.is_empty() {
+                    return Err(Error::Hierarchy(hierarchy::HierarchyError::new(problems)));
+                }
+                *tree = next_tree;
+            }
+            Err(error) => return Err(Error::Plan(error)),
+        }
+    }
 }
 
 /// Removes a mirror claim and makes its chapters and pages editable.

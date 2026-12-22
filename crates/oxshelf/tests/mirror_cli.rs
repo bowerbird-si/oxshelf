@@ -199,18 +199,21 @@ async fn mirror_dry_run_reports_every_page_over_the_sanitizer_limits()
         folder.path().join("guide.md"),
         "# Guide\n\nRead the instructions.",
     )?;
+    // 2,097,151 bytes on disk (passes 2 MiB scan limit) renders to 2,097,158 HTML
+    // bytes once wrapped in `<p>...</p>\n`, exceeding the 2 MiB sanitizer byte limit.
     std::fs::write(
         folder.path().join("bytes.md"),
-        format!("<p>{}</p>\n", "x".repeat(1_048_576)),
+        format!("{}\n", "x".repeat(2_097_150)),
     )?;
+    // 65,535 `<p>x</p>` paragraphs (~524 KB on disk) exceed the 131,072 node limit.
     std::fs::write(
         folder.path().join("nodes.md"),
-        format!("{}\n", "<p>x</p>".repeat(4_095)),
+        format!("{}\n", "<p>x</p>".repeat(65_535)),
     )?;
     let path = folder.path().to_str().ok_or("non-UTF-8 fixture path")?;
     let messages = [
-        "bytes.md: too large for the HTML sanitizer: 1,048,584 bytes (limit 1,048,576) and about 6 HTML nodes (limit 8,192)",
-        "nodes.md: too large for the HTML sanitizer: 32,761 bytes (limit 1,048,576) and about 8,194 HTML nodes (limit 8,192)",
+        "bytes.md: too large for the HTML sanitizer: 2,097,158 bytes (limit 2,097,152) and about 6 HTML nodes (limit 131,072)",
+        "nodes.md: too large for the HTML sanitizer: 524,281 bytes (limit 2,097,152) and about 131,074 HTML nodes (limit 131,072)",
     ];
     for (mode, args) in [
         (
@@ -271,23 +274,25 @@ async fn mirror_dry_run_reports_phase_one_and_phase_two_oversized_pages_together
     std::fs::write(folder.path().join("target.md"), "# Target\n\nValid page.\n")?;
     // Give phase1.md an explicit heading/ID and raw HTML so prepare() runs the
     // full sanitizer during phase one (hierarchy::build) rather than deferring
-    // sanitization to phase two.
+    // sanitization to phase two. File fits <= 2 MiB on disk and crosses 2 MiB
+    // once `# Phase One` becomes `<span id="phase-one"></span>`.
     std::fs::write(
         folder.path().join("phase1.md"),
-        format!("# Phase One\n\n<p id=\"p1\">{}</p>\n", "x".repeat(1_048_576)),
+        format!("# Phase One\n\n<p id=\"p1\">{}</p>\n", "x".repeat(2_097_120)),
     )?;
-    // Passes phase-one prepare (< 1,048,576 bytes), then grows past 1,048,576 bytes
-    // in phase two once links to target.md expand to full wiki URLs, while also
-    // exercising a link to the failed phase-one file (treated as unresolved).
+    // Passes phase-one prepare (< 2,097,152 HTML bytes), then grows past
+    // 2,097,152 HTML bytes in phase two once links to target.md expand to full
+    // wiki URLs, while exercising a link to the failed phase-one file.
+    const LIMIT: usize = 2 * 1024 * 1024;
     let links = concat!(
         r#"<p><a href="target.md">1</a><a href="target.md">2</a>"#,
         r#"<a href="target.md">3</a><a href="target.md">4</a>"#,
         r#"<a href="phase1.md">broken</a></p>"#,
     );
-    let fill = 1_048_576 - links.len() - "<p></p>".len() - 4;
-    let phase2_html = format!("{links}<p>{}</p>", "y".repeat(fill));
-    assert!(phase2_html.len() < 1_048_576);
-    std::fs::write(folder.path().join("phase2.md"), &phase2_html)?;
+    let pad = LIMIT - links.len() - "<p></p>".len() - 4;
+    let phase2_md = format!("{links}<p>{}</p>", "y".repeat(pad));
+    assert!(phase2_md.len() < LIMIT);
+    std::fs::write(folder.path().join("phase2.md"), &phase2_md)?;
 
     let index = oxshelf_core::mirror::scan::scan(folder.path())?;
     let phase1_err =
@@ -591,5 +596,102 @@ async fn mirror_domain_lock_timeout(
     .fetch_one(pool)
     .await?;
     assert_eq!(count, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mirror_cli_skip_oversized_reports_details_and_rewrites_links_as_skipped()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let db = root.path().join("wiki.sqlite");
+    let pool = DbPool::connect(DbKind::Sqlite, &format!("sqlite://{}?mode=rwc", db.display()), 2).await?;
+    let prefix = TablePrefix::new("mirror_")?;
+    schema::migrate_db(&pool, &prefix).await?;
+    let repo = Repository::new(pool, prefix);
+    let actor = repo.user_context(1).await?;
+    repo.create_book(
+        &actor,
+        &ContainerInput {
+            name: "Manual",
+            ..Default::default()
+        },
+    )
+    .await?;
+    let folder = tempfile::tempdir()?;
+    std::fs::write(
+        folder.path().join("guide.md"),
+        "# Guide\n\nSee [Bytes](bytes.md) and [Nodes](nodes.md).\n",
+    )?;
+    std::fs::write(
+        folder.path().join("bytes.md"),
+        format!("{}\n", "x".repeat(2_097_150)),
+    )?;
+    std::fs::write(
+        folder.path().join("nodes.md"),
+        format!("{}\n", "<p>x</p>".repeat(65_535)),
+    )?;
+    let path = folder.path().to_str().ok_or("non-UTF-8 fixture path")?;
+
+    // Dry-run JSON reports oversized warnings and skipped links without saving anything.
+    let dry = invoke(
+        root.path(),
+        &[
+            "mirror:markdown",
+            path,
+            "--book=manual",
+            "--skip-oversized",
+            "--dry-run",
+            "--json",
+        ],
+    )?;
+    assert_eq!(
+        dry.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&dry.stdout)?;
+    assert_eq!(report["pages"]["created"], 1);
+    assert_eq!(report["warnings"].as_array().map(Vec::len), Some(2));
+    assert_eq!(report["warnings"][0]["kind"], "oversized");
+    assert_eq!(report["warnings"][0]["detail"]["path"], "bytes.md");
+    assert_eq!(report["warnings"][0]["detail"]["bytes"], 2_097_158);
+    assert_eq!(report["warnings"][0]["detail"]["byte_limit"], 2_097_152);
+    assert_eq!(report["warnings"][0]["detail"]["limit"], "bytes");
+    assert_eq!(report["warnings"][1]["kind"], "oversized");
+    assert_eq!(report["warnings"][1]["detail"]["path"], "nodes.md");
+    assert_eq!(report["warnings"][1]["detail"]["nodes"], 131_074);
+    assert_eq!(report["warnings"][1]["detail"]["node_limit"], 131_072);
+    assert_eq!(report["warnings"][1]["detail"]["limit"], "nodes");
+    assert_eq!(report["unresolved"][0]["link"], "bytes.md");
+    assert_eq!(report["unresolved"][0]["kind"], "skipped");
+    assert_eq!(report["unresolved"][1]["link"], "nodes.md");
+    assert_eq!(report["unresolved"][1]["kind"], "skipped");
+
+    // Real text run creates guide.md and prints human-readable oversized warnings.
+    let applied = invoke(
+        root.path(),
+        &["mirror:markdown", path, "--book=manual", "--skip-oversized"],
+    )?;
+    assert_eq!(
+        applied.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    let stdout = String::from_utf8(applied.stdout)?;
+    assert!(stdout.contains("Pages: 1 created"), "{stdout}");
+    assert!(
+        stdout.contains(
+            "\"bytes.md\": skipped (too large for the HTML sanitizer: 2,097,158 bytes (limit 2,097,152) and about 6 HTML nodes (limit 131,072))"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "\"nodes.md\": skipped (too large for the HTML sanitizer: 524,281 bytes (limit 2,097,152) and about 131,074 HTML nodes (limit 131,072))"
+        ),
+        "{stdout}"
+    );
     Ok(())
 }

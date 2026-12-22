@@ -187,6 +187,12 @@ pub enum SkipReason {
     /// let _ = oxshelf_core::mirror::scan::SkipReason::NotUtf8;
     /// ```
     NotUtf8,
+    /// Markdown page exceeded the HTML sanitizer limits and was skipped via `--skip-oversized`.
+    ///
+    /// ```
+    /// let _ = oxshelf_core::mirror::scan::SkipReason::Oversized;
+    /// ```
+    Oversized,
 }
 
 /// Why the walk could not return a complete index.

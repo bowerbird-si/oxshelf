@@ -41,7 +41,7 @@ const COMMANDS: &[(&str, &str, usize, usize)] = &[
     ("reindex-search", "", 0, 0),
     (
         "mirror:markdown",
-        "<folder> --book=<slug> [--user=<email>] [--id-key=<key>] [--files-url=<url>] [--images-url=<url>] [--allow-restricted-removal] [--dry-run] [--json]",
+        "<folder> --book=<slug> [--user=<email>] [--id-key=<key>] [--files-url=<url>] [--images-url=<url>] [--allow-restricted-removal] [--skip-oversized] [--dry-run] [--json]",
         1,
         1,
     ),
@@ -910,13 +910,13 @@ async fn mirror(ctx: &Context<'_>, command: &str, args: &Args<'_>, console: &mut
     let result = if command == "mirror:detach" {
         apply::detach(&ctx.repo, &actor, slug).await.map(|()| None)
     } else {
-        let options = Options {
-            id_key: args.value("id-key").unwrap_or("id"),
-            files_url: args.value("files-url"),
-            images_url: args.value("images-url"),
-            allow_restricted_removal: args.has("allow-restricted-removal"),
-            dry_run: args.has("dry-run"),
-        };
+        let options = Options::default()
+            .with_id_key(args.value("id-key").unwrap_or("id"))
+            .with_files_url(args.value("files-url"))
+            .with_images_url(args.value("images-url"))
+            .with_allow_restricted_removal(args.has("allow-restricted-removal"))
+            .with_skip_oversized(args.has("skip-oversized"))
+            .with_dry_run(args.has("dry-run"));
         let folder = args.pos.first().ok_or_else(|| invalid("a folder is required"))?;
         apply::run(&ctx.repo, &actor, slug, Path::new(folder), &options)
             .await

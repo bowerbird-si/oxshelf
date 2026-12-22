@@ -9,13 +9,16 @@
 use super::{
     hierarchy::{Item, Kind, Tree, dirname},
     matching::{self, Record},
-    render::{self, BaseUrls, LinkIssue, LinkReport, RenderError, Target},
+    render::{
+        self, BaseUrls, LinkIssue, LinkReport, RenderError, SANITIZER_MAX_BYTES, SANITIZER_MAX_NODES, Target,
+        grouped,
+    },
     scan::{FolderIndex, MAX_REPORT_ITEMS, SkipReason, display_path},
 };
 use crate::{collaboration::Tag, knowledge_graph::WorkflowStatus};
 use serde::Serialize;
 use serde_json::Value;
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
 /// The complete source snapshot used to build a plan.
 ///
@@ -612,6 +615,116 @@ pub struct Counts {
     pub unchanged: usize,
 }
 
+/// Details of a Markdown page left out because it exceeded the HTML sanitizer limits.
+///
+/// ~~~
+/// # fn example(page: &oxshelf_core::mirror::plan::OversizedPage) {
+/// let _ = (&page.path, page.bytes, page.byte_limit, page.nodes, page.node_limit, page.limit);
+/// # }
+/// ~~~
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct OversizedPage {
+    /// Relative source path of the skipped Markdown page.
+    ///
+    /// ~~~
+    /// # fn example(value: &oxshelf_core::mirror::plan::OversizedPage) {
+    /// let _ = &value.path;
+    /// # }
+    /// ~~~
+    pub path: String,
+    /// Measured HTML byte length passed to the sanitizer.
+    ///
+    /// ~~~
+    /// # fn example(value: &oxshelf_core::mirror::plan::OversizedPage) {
+    /// let _ = value.bytes;
+    /// # }
+    /// ~~~
+    pub bytes: usize,
+    /// Maximum HTML byte limit enforced by the sanitizer.
+    ///
+    /// ~~~
+    /// # fn example(value: &oxshelf_core::mirror::plan::OversizedPage) {
+    /// let _ = value.byte_limit;
+    /// # }
+    /// ~~~
+    pub byte_limit: usize,
+    /// Approximate number of HTML nodes in the sanitizer input.
+    ///
+    /// ~~~
+    /// # fn example(value: &oxshelf_core::mirror::plan::OversizedPage) {
+    /// let _ = value.nodes;
+    /// # }
+    /// ~~~
+    pub nodes: usize,
+    /// Maximum HTML node limit enforced by the sanitizer.
+    ///
+    /// ~~~
+    /// # fn example(value: &oxshelf_core::mirror::plan::OversizedPage) {
+    /// let _ = value.node_limit;
+    /// # }
+    /// ~~~
+    pub node_limit: usize,
+    /// Which sanitizer limit was exceeded (`"bytes"`, `"nodes"`, `"bytes-and-nodes"`, or `"other"`).
+    ///
+    /// ~~~
+    /// # fn example(value: &oxshelf_core::mirror::plan::OversizedPage) {
+    /// let _ = value.limit;
+    /// # }
+    /// ~~~
+    pub limit: &'static str,
+}
+
+impl OversizedPage {
+    pub(super) fn from_measured(path: String, bytes: usize, nodes: usize) -> Self {
+        let over_bytes = bytes > SANITIZER_MAX_BYTES;
+        let over_nodes = nodes > SANITIZER_MAX_NODES;
+        let limit = match (over_bytes, over_nodes) {
+            (true, true) => "bytes-and-nodes",
+            (true, false) => "bytes",
+            (false, true) => "nodes",
+            (false, false) => "other",
+        };
+        Self {
+            path,
+            bytes,
+            byte_limit: SANITIZER_MAX_BYTES,
+            nodes,
+            node_limit: SANITIZER_MAX_NODES,
+            limit,
+        }
+    }
+
+    pub(super) fn from_html_limit(path: String, byte_limit: usize) -> Self {
+        Self {
+            path,
+            bytes: byte_limit.saturating_add(1),
+            byte_limit,
+            nodes: 0,
+            node_limit: SANITIZER_MAX_NODES,
+            limit: "bytes",
+        }
+    }
+}
+
+impl fmt::Display for OversizedPage {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let extra = if self.limit == "other" {
+            "; another sanitizer limit, such as nesting depth, was reached"
+        } else {
+            ""
+        };
+        write!(
+            out,
+            "too large for the HTML sanitizer: {} bytes (limit {}) and about {} HTML nodes (limit {}){extra}",
+            grouped(self.bytes),
+            grouped(self.byte_limit),
+            grouped(self.nodes),
+            grouped(self.node_limit),
+        )
+    }
+}
+
 /// One warning retained in the report.
 ///
 /// ~~~
@@ -630,6 +743,14 @@ pub enum Warning {
     /// let _ = Warning::Skipped("hidden".into(), SkipReason::Hidden);
     /// ~~~
     Skipped(String, SkipReason),
+    /// A Markdown page exceeded the HTML sanitizer limits and was skipped via `--skip-oversized`.
+    ///
+    /// ~~~
+    /// # fn example(page: oxshelf_core::mirror::plan::OversizedPage) {
+    /// let _ = oxshelf_core::mirror::plan::Warning::Oversized(page);
+    /// # }
+    /// ~~~
+    Oversized(OversizedPage),
     /// A front matter status value was unrecognized and retained as metadata.
     ///
     /// ~~~
@@ -799,6 +920,7 @@ impl fmt::Display for Report {
         for warning in &self.warnings {
             match warning {
                 Warning::Skipped(path, reason) => writeln!(out, "  {path:?}: skipped ({reason:?})")?,
+                Warning::Oversized(page) => writeln!(out, "  {:?}: skipped ({page})", page.path)?,
                 Warning::UnknownStatus(path, status) => writeln!(out, "  {path:?}: unknown status {status}")?,
                 Warning::DroppedQuery(link) => {
                     writeln!(out, "  {:?}: dropped query from {:?}", link.file, link.link)?
@@ -967,6 +1089,16 @@ pub fn build(
     allow_restricted_removal: bool,
     url: impl Fn(Kind, EntityId, &Item) -> String,
 ) -> Result<Plan, PlanError> {
+    build_with_oversized(desired, live, allow_restricted_removal, &BTreeMap::new(), url)
+}
+
+pub(super) fn build_with_oversized(
+    desired: Desired<'_>,
+    live: &Live,
+    allow_restricted_removal: bool,
+    oversized: &BTreeMap<String, OversizedPage>,
+    url: impl Fn(Kind, EntityId, &Item) -> String,
+) -> Result<Plan, PlanError> {
     let Desired { index, tree, bases } = desired;
     let records = live
         .entities
@@ -1023,7 +1155,14 @@ pub fn build(
     let mut report = Report::default();
     let mut links = LinkReport::default();
     for (path, reason) in &index.skipped {
-        report.warning(Warning::Skipped(display_path(path).into_owned(), *reason));
+        let displayed = display_path(path);
+        if *reason == SkipReason::Oversized
+            && let Some(page) = oversized.get(displayed.as_ref())
+        {
+            report.warning(Warning::Oversized(page.clone()));
+        } else {
+            report.warning(Warning::Skipped(displayed.into_owned(), *reason));
+        }
     }
     for (i, item) in tree.items.iter().enumerate() {
         let html = if let Some(page) = &item.page {

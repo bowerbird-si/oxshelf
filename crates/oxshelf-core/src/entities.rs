@@ -260,13 +260,18 @@ pub(crate) fn retained_wiki_ids(html: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+pub(crate) const WIKI_SANITIZER_MAX_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const WIKI_SANITIZER_MAX_NODES: usize = 131_072;
+pub(crate) const WIKI_SANITIZER_MAX_MARKUP: usize = 262_144;
+pub(crate) const WIKI_SANITIZER_MAX_TOTAL_ATTRS: usize = 131_072;
+
 // The published purifier deliberately drops form controls and only accepts custom
 // attributes in inert namespaces. Transport just the two BookStack data fields
 // through the sanitizer, then restore only those tags on the purifier's output so
 // void elements and all other markup keep the purifier's exact serialization.
 pub(crate) fn purify_wiki(input: &str) -> DomainResult<String> {
     // Match the purifier's input bound before parsing the transport DOM.
-    if input.len() > 1024 * 1024 {
+    if input.len() > WIKI_SANITIZER_MAX_BYTES {
         return Ok(wiki_purifier()?.clean(input, None)?);
     }
     let Some((rewritten, transported)) = rewrite_wiki_transport(input) else {
@@ -278,8 +283,8 @@ pub(crate) fn purify_wiki(input: &str) -> DomainResult<String> {
     }
     let restored = restore_wiki_transport(&cleaned);
     // Restoring checked checkboxes expands the placeholder span, so enforce the
-    // 1 MiB bound on the final stored bytes too; otherwise the next read would fail.
-    if restored.len() > 1024 * 1024 {
+    // purifier byte bound on the final stored bytes too; otherwise the next read would fail.
+    if restored.len() > WIKI_SANITIZER_MAX_BYTES {
         return Err(DomainError::Html(
             laravel_rust_purifier::PurifierError::ResourceLimit,
         ));
@@ -413,13 +418,14 @@ fn rewrite_tag_attr_name(tag: &str, from: &str, to: &str, output: &mut String) {
 }
 
 fn wiki_purifier() -> Result<&'static laravel_rust_purifier::Purifier, laravel_rust_purifier::PurifierError> {
-    use laravel_rust_purifier::{DirectiveMap, Purifier, PurifierConfig, PurifierError};
+    use laravel_rust_purifier::{DirectiveMap, Purifier, PurifierConfig, PurifierError, ResourceLimits};
     use serde_json::json;
     use std::sync::OnceLock;
     static PURIFIER: OnceLock<Result<Purifier, PurifierError>> = OnceLock::new();
     PURIFIER.get_or_init(|| {
         // The published default is for short rich-text fields, not wiki markup.
-        // Set a declarative policy; the purifier still owns parsing and all value validation.
+        // Set a declarative policy and an explicit whole-page resource budget;
+        // the purifier still owns parsing and all value validation.
         let policy = DirectiveMap::from_iter([
             ("HTML.Doctype".into(), json!("HTML 4.01 Transitional")),
             ("HTML.Allowed".into(), json!(concat!(
@@ -442,7 +448,16 @@ fn wiki_purifier() -> Result<&'static laravel_rust_purifier::Purifier, laravel_r
                 ]
             }
         })))?;
-        Purifier::new(Some(config.with_profile("default", policy)))
+        let limits = ResourceLimits::default()
+            .with_max_bytes(WIKI_SANITIZER_MAX_BYTES)
+            .with_max_nodes(WIKI_SANITIZER_MAX_NODES)
+            .with_max_markup(WIKI_SANITIZER_MAX_MARKUP)
+            .with_max_total_attrs(WIKI_SANITIZER_MAX_TOTAL_ATTRS);
+        Purifier::new(Some(
+            config
+                .with_profile("default", policy)
+                .with_resource_limits(limits),
+        ))
     }).as_ref().map_err(Clone::clone)
 }
 
@@ -3141,7 +3156,7 @@ pub(crate) fn event(kind: EntityType, create: bool) -> &'static str {
 mod tests {
     use super::*;
 
-    const PURIFIER_BYTES: usize = 1024 * 1024;
+    const PURIFIER_BYTES: usize = WIKI_SANITIZER_MAX_BYTES;
 
     #[test]
     fn slugs_and_fallback() {
@@ -3213,7 +3228,7 @@ mod tests {
         let page = format!("{head}{}</pre>", "a".repeat(PURIFIER_BYTES - head.len() - 6));
         assert_eq!(page.len(), PURIFIER_BYTES);
         let (_, stored) = ContentOptions::default().prepare(&page)?;
-        assert_eq!(stored.len(), 1_048_572);
+        assert_eq!(stored.len(), PURIFIER_BYTES - 4);
         assert!(stored == page.replace("&#45;", "-"));
         assert!(ContentOptions::default().prepare(&stored)?.1 == stored);
         Ok(())
@@ -3290,8 +3305,8 @@ mod tests {
     #[test]
     fn purifier_rejects_an_oversized_single_block() {
         for html in [
-            format!("<p>{}</p>", "x".repeat(1024 * 1024)),
-            format!("<pre>{}</pre>", "x".repeat(1024 * 1024)),
+            format!("<p>{}</p>", "x".repeat(WIKI_SANITIZER_MAX_BYTES)),
+            format!("<pre>{}</pre>", "x".repeat(WIKI_SANITIZER_MAX_BYTES)),
         ] {
             assert!(matches!(
                 purify_wiki(&html),
@@ -3300,6 +3315,32 @@ mod tests {
                 ))
             ));
         }
+    }
+
+    #[test]
+    fn purifier_accepts_large_pages_and_tables_past_default_purifier_limits() -> DomainResult<()> {
+        // Over the default 1 MiB byte limit, well within the 2 MiB wiki budget.
+        let large_text = format!("<p>{}</p><script>bad()</script>", "a".repeat(1_500_000));
+        let (_, stored) = ContentOptions::default().prepare(&large_text)?;
+        assert_eq!(stored.len(), 1_500_007);
+        assert!(!stored.contains("<script"));
+        assert_eq!(ContentOptions::default().prepare(&stored)?.1, stored);
+
+        // Over the default 8,192-node limit: a large 3,000-row x 4-column table (~27,000 nodes).
+        let mut table = String::from("<table>");
+        for row in 0..3_000 {
+            table.push_str("<tr>");
+            for col in 0..4 {
+                table.push_str(&format!("<td>R{row}C{col}</td>"));
+            }
+            table.push_str("</tr>");
+        }
+        table.push_str("</table><input type=\"checkbox\" checked=\"checked\" />");
+        let (_, stored_table) = ContentOptions::default().prepare(&table)?;
+        assert!(stored_table.contains("<td>R2999C3</td>"));
+        assert!(stored_table.contains("<input type=\"checkbox\" checked=\"checked\" disabled=\"disabled\">"));
+        assert_eq!(ContentOptions::default().prepare(&stored_table)?.1, stored_table);
+        Ok(())
     }
 
     #[test]
@@ -3327,7 +3368,7 @@ mod tests {
         let block = |letter: &str| {
             format!(
                 "<input type='checkbox'><pre>\n\n{}</pre>",
-                letter.repeat(512 * 1024)
+                letter.repeat(WIKI_SANITIZER_MAX_BYTES / 2)
             )
         };
         let (first, second) = (block("a"), block("b"));
@@ -3342,10 +3383,11 @@ mod tests {
     #[test]
     fn purifier_write_enforces_the_exact_node_limit() -> DomainResult<()> {
         let page = |breaks| format!("<pre>{}</pre>", "<br>".repeat(breaks));
-        let (_, accepted) = ContentOptions::default().prepare(&page(8_188))?;
-        assert_eq!(accepted.matches("<br />").count(), 8_188);
+        let max_breaks = WIKI_SANITIZER_MAX_NODES - 4;
+        let (_, accepted) = ContentOptions::default().prepare(&page(max_breaks))?;
+        assert_eq!(accepted.matches("<br />").count(), max_breaks);
         assert!(matches!(
-            ContentOptions::default().prepare(&page(8_189)),
+            ContentOptions::default().prepare(&page(max_breaks + 1)),
             Err(DomainError::Html(
                 laravel_rust_purifier::PurifierError::ResourceLimit
             ))
@@ -3355,8 +3397,8 @@ mod tests {
 
     #[test]
     fn purifier_write_enforces_markup_and_attribute_limits() {
-        let markup = "<b></b>".repeat(4_097);
-        assert_eq!(markup.len(), 28_679);
+        let markup = "</b>".repeat(WIKI_SANITIZER_MAX_MARKUP + 1);
+        assert!(markup.len() <= WIKI_SANITIZER_MAX_BYTES);
         let attributes = format!("<p{}>Note</p>", " title='a'".repeat(129));
         for page in [markup, attributes] {
             assert!(matches!(
@@ -3370,9 +3412,10 @@ mod tests {
 
     #[test]
     fn purifier_write_and_read_enforce_the_node_limit() -> DomainResult<()> {
-        // The purifier's 8,192-node arena includes the document, context and
-        // fragment root, so 4,094 paragraphs plus one rule fill it exactly.
-        let at_limit = format!("{}<hr />", "<p>Note</p>".repeat(4_094));
+        // The purifier's 131,072-node arena includes the document, context and
+        // fragment root, so 65,534 paragraphs plus one rule fill it exactly.
+        let pairs = (WIKI_SANITIZER_MAX_NODES - 4) / 2;
+        let at_limit = format!("{}<hr />", "<p>Note</p>".repeat(pairs));
         let beyond_limit = format!("{at_limit}<hr />");
         assert!(ContentOptions::default().prepare(&at_limit)?.1 == at_limit);
         assert!(matches!(
