@@ -13,7 +13,10 @@ use oxshelf_core::{
     entities::{ContainerInput, ContentOptions, CopyInput},
     exports::{ImportRepo, ImportUploadError},
     media::{ImageService, MediaStorage, PageImageKind},
-    mirror::apply::{Error as MirrorError, Options, detach, run},
+    mirror::{
+        apply::{Error as MirrorError, Options, detach, run},
+        plan::Warning,
+    },
     models::{EntityKey, EntityType},
     permissions::{EntityPermissionRule, PermissionsUpdater},
     references::{PageIncludeParser, ReferenceStore, ReferenceUpdater},
@@ -1570,5 +1573,140 @@ async fn skip_oversized_preserves_idempotence_when_symbolic_url_would_exceed_lim
     assert!(!second.has_changes(), "second run must be idempotent: {second}");
     assert_eq!(second.pages.unchanged, 2);
     assert_eq!(second.pages.created, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn skip_oversized_preserves_idempotence_across_sqlite_id_digit_boundary() -> Result {
+    const LIMIT: usize = 2 * 1024 * 1024;
+    let pool = DbPool::connect(DbKind::Sqlite, "sqlite::memory:", 1).await?;
+    let prefix = Default::default();
+    schema::migrate_db(&pool, &prefix).await?;
+    let config =
+        OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("APP_URL", "https://wiki.example.test")])?;
+    let repo = Repository::new(pool.clone(), prefix.clone()).with_auth_options(&config);
+    let actor = repo.user_context(1).await?;
+    let book = repo
+        .create_book(
+            &actor,
+            &ContainerInput {
+                name: "Manual",
+                ..Default::default()
+            },
+        )
+        .await?;
+    // Advance the SQLite entity allocator so the next allocated ID is exactly 9.
+    let mut seq_tx = pool.begin_write().await?;
+    loop {
+        let next = seq_tx.allocate_sqlite_entity_id(&prefix).await?;
+        if next >= 8 {
+            assert_eq!(next, 8);
+            break;
+        }
+    }
+    seq_tx.commit().await?;
+
+    let folder = tempfile::tempdir()?;
+    fs::write(folder.path().join("target.md"), "# Target\n")?;
+    // `edge.md` sorts before `target.md`, so Pass 1 allocates `edge.md` = 9 and
+    // `target.md` = 10. Pad `edge.md` to fit exact `LIMIT` with `/link/9` (1 digit)
+    // and overflow to `LIMIT + 1` with `/link/10` (2 digits).
+    let link = r#"<p><a href="target.md">T</a></p>"#;
+    let url_1 = "https://wiki.example.test/link/9";
+    let overhead = "<p></p>".len() + link.len() - "target.md".len() + url_1.len();
+    let pad = LIMIT - overhead;
+    fs::write(
+        folder.path().join("edge.md"),
+        format!("{link}<p>{}</p>", "x".repeat(pad)),
+    )?;
+
+    let skip_opts = Options::default().with_skip_oversized(true);
+    let first = run(&repo, &actor, &book.entity.slug, folder.path(), &skip_opts).await?;
+    assert_eq!(first.pages.created, 1, "only target.md should commit: {first}");
+    assert!(
+        first
+            .warnings
+            .iter()
+            .any(|w| matches!(w, Warning::Oversized(page) if page.path == "edge.md")),
+        "edge.md should be skipped after real-ID overflow: {first}"
+    );
+
+    // An unchanged second run must remain idempotent (target.md must not have rolled
+    // back to ID 9 and caused run 2 to create edge.md).
+    let second = run(&repo, &actor, &book.entity.slug, folder.path(), &skip_opts).await?;
+    assert!(!second.has_changes(), "second run must be idempotent: {second}");
+    assert_eq!(second.pages.created, 0);
+    assert_eq!(second.pages.unchanged, 1);
+    assert!(
+        second
+            .warnings
+            .iter()
+            .any(|w| matches!(w, Warning::Oversized(page) if page.path == "edge.md")),
+        "{second}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn skip_oversized_rescues_page_whose_link_target_was_simultaneously_skipped_in_final_plan() -> Result {
+    const LIMIT: usize = 2 * 1024 * 1024;
+    let pool = DbPool::connect(DbKind::Sqlite, "sqlite::memory:", 1).await?;
+    let prefix = Default::default();
+    schema::migrate_db(&pool, &prefix).await?;
+    let config =
+        OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("APP_URL", "https://wiki.example.test")])?;
+    let repo = Repository::new(pool.clone(), prefix.clone()).with_auth_options(&config);
+    let actor = repo.user_context(1).await?;
+    let book = repo
+        .create_book(
+            &actor,
+            &ContainerInput {
+                name: "Rescue",
+                ..Default::default()
+            },
+        )
+        .await?;
+    // Advance SQLite allocator past 9 so newly created pages get 2-digit IDs (>= 10).
+    let mut seq_tx = pool.begin_write().await?;
+    while seq_tx.allocate_sqlite_entity_id(&prefix).await? < 9 {}
+    seq_tx.commit().await?;
+
+    let folder = tempfile::tempdir()?;
+    fs::write(folder.path().join("c.md"), "# C\n")?;
+    // `s.md` links to `c.md`: fits `/link/1` (lower-bound planning) but overflows
+    // with any 2-digit ID (`/link/10`+) in `final_plan`.
+    let link_c = r#"<p><a href="c.md">C</a></p>"#;
+    let url_1 = "https://wiki.example.test/link/1";
+    let pad_s = LIMIT - ("<p></p>".len() + link_c.len() - "c.md".len() + url_1.len());
+    fs::write(
+        folder.path().join("s.md"),
+        format!("{link_c}<p>{}</p>", "s".repeat(pad_s)),
+    )?;
+    // `p.md` links to `s.md`: also fits `/link/1` and overflows `/link/10`+ in Pass 1
+    // alongside `s.md`, but once `s.md` is skipped its link degrades to plain text
+    // (`<p>S</p>`) and `p.md` fits cleanly!
+    let link_s = r#"<p><a href="s.md">S</a></p>"#;
+    let pad_p = LIMIT - ("<p></p>".len() + link_s.len() - "s.md".len() + url_1.len());
+    fs::write(
+        folder.path().join("p.md"),
+        format!("{link_s}<p>{}</p>", "p".repeat(pad_p)),
+    )?;
+
+    let skip_opts = Options::default().with_skip_oversized(true);
+    let first = run(&repo, &actor, &book.entity.slug, folder.path(), &skip_opts).await?;
+    assert_eq!(
+        first.pages.created, 2,
+        "c.md and rescued p.md must both commit on run 1: {first}"
+    );
+    assert_eq!(first.warnings.len(), 1, "{first}");
+    assert!(
+        matches!(&first.warnings[0], Warning::Oversized(page) if page.path == "s.md"),
+        "only s.md should remain skipped: {first}"
+    );
+
+    let second = run(&repo, &actor, &book.entity.slug, folder.path(), &skip_opts).await?;
+    assert!(!second.has_changes(), "second run must be idempotent: {second}");
+    assert_eq!(second.pages.unchanged, 2);
+    assert_eq!(second.warnings.len(), 1, "{second}");
     Ok(())
 }

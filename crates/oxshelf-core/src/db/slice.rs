@@ -376,4 +376,26 @@ impl DbConn {
         )))).await?.ok_or(sqlx::Error::RowNotFound)?;
         row.integer(0)
     }
+
+    pub(crate) async fn advance_sqlite_entity_sequence(
+        &mut self,
+        prefix: &TablePrefix,
+        floor: u64,
+    ) -> sqlx::Result<()> {
+        if self.kind() != DbKind::Sqlite || floor == 0 {
+            return Ok(());
+        }
+        let floor = i64::try_from(floor)
+            .map_err(|_| sqlx::Error::Protocol("entity sequence floor overflow".into()))?;
+        let sequence = prefix.quoted_table(DbKind::Sqlite, "oxshelf_entity_sequence");
+        self.execute(
+            Sql::new(AssertSqlSafe(format!(
+                "INSERT INTO {sequence} (singleton,last_id) VALUES (1,?) \
+                 ON CONFLICT(singleton) DO UPDATE SET last_id=MAX(last_id,excluded.last_id)"
+            )))
+            .bind(floor),
+        )
+        .await?;
+        Ok(())
+    }
 }

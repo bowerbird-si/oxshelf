@@ -1,7 +1,7 @@
 //! Plans a folder mirror and applies it under the shared domain lock.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
 };
 
@@ -215,15 +215,9 @@ async fn run_before_apply(
         state
     };
     let mut index = scan::scan(folder)?;
-    let mut excluded = BTreeMap::new();
-    let mut oversized = BTreeMap::new();
-    let (mut tree, mut problems) = prepare_tree(
-        &mut index,
-        options.id_key,
-        options.skip_oversized,
-        &mut excluded,
-        &mut oversized,
-    );
+    let mut skip = SkipState::default();
+    let (mut tree, mut problems) =
+        prepare_tree(&mut index, options.id_key, options.skip_oversized, &mut skip);
     let root = repo
         .app_base_url
         .as_ref()
@@ -234,22 +228,20 @@ async fn run_before_apply(
         // pages pushed over sanitizer limits by link rewriting too, treating
         // links to failed phase-one files as unresolved.
         let desired = Desired::new(&index, &tree, &bases);
-        if let Err(plan::PlanError::Render(render_errors)) = plan::build_with_oversized(
-            desired,
-            &observed.live,
-            true,
-            &oversized,
-            |kind, id, _| match kind {
-                Kind::Page => page_url(id),
-                Kind::Chapter => {
-                    let slug = observed
-                        .slugs
-                        .get(&id)
-                        .map_or_else(|| id.to_string(), Clone::clone);
-                    format!("{root}/books/{}/chapter/{slug}", observed.book_slug)
+        if let Err(plan::PlanError::Render(render_errors)) =
+            plan::build_with_oversized(desired, &observed.live, true, &skip.oversized, |kind, id, _| {
+                match kind {
+                    Kind::Page => page_url(id),
+                    Kind::Chapter => {
+                        let slug = observed
+                            .slugs
+                            .get(&id)
+                            .map_or_else(|| id.to_string(), Clone::clone);
+                        format!("{root}/books/{}/chapter/{slug}", observed.book_slug)
+                    }
                 }
-            },
-        ) {
+            })
+        {
             problems.extend(
                 render_errors
                     .into_iter()
@@ -271,8 +263,7 @@ async fn run_before_apply(
         root,
         &observed,
         options,
-        &mut excluded,
-        &mut oversized,
+        &mut skip,
     )?;
     if options.dry_run {
         initial.describe_preview();
@@ -286,6 +277,7 @@ async fn run_before_apply(
     repo.mirror_write = true;
     let mut last_state = Some(observed);
     let mut replan_needed = false;
+    let mut min_entity_id: u64 = 0;
     loop {
         let mut tx = repo.begin_domain().await?;
         let actor = repo.user_context_on(&mut tx, actor.id()).await?;
@@ -294,14 +286,10 @@ async fn run_before_apply(
         if state_changed {
             // A competing run mutated the book while we waited for the lock.
             // Restore any pages pruned against the stale snapshot and plan fresh.
-            restore_excluded(&mut index, &mut excluded, &mut oversized);
-            let (next_tree, problems) = prepare_tree(
-                &mut index,
-                options.id_key,
-                options.skip_oversized,
-                &mut excluded,
-                &mut oversized,
-            );
+            skip.restore_all(&mut index);
+            min_entity_id = 0;
+            let (next_tree, problems) =
+                prepare_tree(&mut index, options.id_key, options.skip_oversized, &mut skip);
             if !problems.is_empty() {
                 tx.rollback().await?;
                 return Err(Error::Hierarchy(hierarchy::HierarchyError::new(problems)));
@@ -318,15 +306,56 @@ async fn run_before_apply(
                 root,
                 &current,
                 options,
-                &mut excluded,
-                &mut oversized,
+                &mut skip,
             )?;
             if is_unchanged(&current, &initial) {
+                if options.skip_oversized && force_replan && !skip.excluded.is_empty() {
+                    let next_id_hint = min_entity_id.saturating_add(1);
+                    let empty_ids = HashMap::new();
+                    let empty_slugs = HashMap::new();
+                    let current_slugs = &current.slugs;
+                    let current_book_slug = &current.book_slug;
+                    let rescued = rescue_excluded_pages(
+                        &mut skip,
+                        &mut index,
+                        &mut tree,
+                        options.id_key,
+                        &bases,
+                        &current.live,
+                        options.allow_restricted_removal,
+                        |kind, id, item| {
+                            staged_rescue_url(
+                                root,
+                                current_book_slug,
+                                &empty_ids,
+                                &empty_slugs,
+                                current_slugs,
+                                next_id_hint,
+                                kind,
+                                id,
+                                item,
+                            )
+                        },
+                    );
+                    if !rescued.is_empty() {
+                        tx.rollback().await?;
+                        skip.last_rescued = rescued.into_iter().collect();
+                        replan_needed = true;
+                        continue;
+                    }
+                }
                 tx.rollback().await?;
                 return Ok(initial.report);
             }
         }
         last_state = Some(current.clone());
+        if min_entity_id > 0 {
+            // Keep entity IDs monotonic across rolled-back attempts on SQLite,
+            // matching PostgreSQL and MySQL/MariaDB sequence behavior so a retry
+            // cannot hand a target a shorter ID than the pass that overflowed.
+            tx.advance_sqlite_entity_sequence(&repo.prefix, min_entity_id)
+                .await?;
+        }
         let MirrorState {
             book_slug,
             mirror,
@@ -343,8 +372,12 @@ async fn run_before_apply(
         };
         let mut ids = HashMap::new();
         let mut activities = Vec::new();
+        let mut attempt_max_id: u64 = 0;
         for entry in initial.entries.iter().filter(|e| e.record.kind == Kind::Chapter) {
             let id = stage_chapter(&repo, &mut tx, &actor, book_id, entry, &mut activities).await?;
+            if entry.action == Action::Create {
+                attempt_max_id = attempt_max_id.max(id);
+            }
             let chapter = repo
                 .lock_entity(&mut tx, EntityKey::new(id, EntityType::Chapter))
                 .await?;
@@ -364,6 +397,7 @@ async fn run_before_apply(
             let id = repo
                 .insert_page_draft_on(&mut tx, &actor, (book_id, chapter), ("", ""))
                 .await?;
+            attempt_max_id = attempt_max_id.max(id);
             ids.insert(entry.entity, id);
         }
         let desired = Desired::new(&index, &tree, &bases);
@@ -371,7 +405,7 @@ async fn run_before_apply(
             desired,
             &live,
             options.allow_restricted_removal,
-            &oversized,
+            &skip.oversized,
             |kind, id, _| match kind {
                 Kind::Page => page_url(ids.get(&id).copied().map_or(id, EntityId::Existing)),
                 Kind::Chapter => chapter_url(slugs.get(&id).map_or_else(|| id.to_string(), Clone::clone)),
@@ -384,11 +418,21 @@ async fn run_before_apply(
                     return Err(Error::Plan(plan::PlanError::Render(fatal)));
                 }
                 tx.rollback().await?;
-                if !skip_oversized_paths(&mut index, &mut excluded, &mut oversized, newly_oversized) {
+                min_entity_id = min_entity_id.max(attempt_max_id);
+                let newly_removed = skip.skip_paths(&mut index, newly_oversized, false);
+                if newly_removed.is_empty() {
                     return Err(Error::Plan(plan::PlanError::Render(fatal)));
                 }
-                let (next_tree, problems) =
-                    prepare_tree(&mut index, options.id_key, true, &mut excluded, &mut oversized);
+                if newly_removed.iter().any(|path| !skip.last_rescued.contains(path)) {
+                    skip.rescue_blocked.clear();
+                }
+                for path in &newly_removed {
+                    if skip.last_rescued.contains(path) {
+                        skip.rescue_blocked.insert(path.clone());
+                    }
+                }
+                skip.last_rescued.clear();
+                let (next_tree, problems) = prepare_tree(&mut index, options.id_key, true, &mut skip);
                 if !problems.is_empty() {
                     return Err(Error::Hierarchy(hierarchy::HierarchyError::new(problems)));
                 }
@@ -398,6 +442,62 @@ async fn run_before_apply(
             }
             Err(error) => return Err(Error::Plan(error)),
         };
+        if options.skip_oversized && !skip.excluded.is_empty() {
+            // Reconsider non-phase-one exclusions against the real staged IDs and
+            // slugs before committing (e.g. a page that overflowed alongside a now-
+            // skipped link target fits once that link degrades to plain text).
+            let staged_page_ids: HashMap<String, u64> = final_plan
+                .entries
+                .iter()
+                .filter(|entry| entry.record.kind == Kind::Page)
+                .filter_map(|entry| {
+                    let real = match entry.entity {
+                        EntityId::Existing(id) => id,
+                        EntityId::New(_) => *ids.get(&entry.entity)?,
+                    };
+                    Some((entry.record.identity.clone(), real))
+                })
+                .collect();
+            let staged_chapter_slugs: HashMap<String, String> = final_plan
+                .entries
+                .iter()
+                .filter(|entry| entry.record.kind == Kind::Chapter)
+                .filter_map(|entry| {
+                    let slug = slugs.get(&entry.entity)?.clone();
+                    Some((entry.record.identity.clone(), slug))
+                })
+                .collect();
+            let next_id_hint = attempt_max_id.max(min_entity_id).saturating_add(1);
+            let rescued = rescue_excluded_pages(
+                &mut skip,
+                &mut index,
+                &mut tree,
+                options.id_key,
+                &bases,
+                &live,
+                options.allow_restricted_removal,
+                |kind, id, item| {
+                    staged_rescue_url(
+                        root,
+                        &book_slug,
+                        &staged_page_ids,
+                        &staged_chapter_slugs,
+                        &slugs,
+                        next_id_hint,
+                        kind,
+                        id,
+                        item,
+                    )
+                },
+            );
+            if !rescued.is_empty() {
+                tx.rollback().await?;
+                min_entity_id = min_entity_id.max(attempt_max_id);
+                skip.last_rescued = rescued.into_iter().collect();
+                replan_needed = true;
+                continue;
+            }
+        }
         let mut events = Vec::new();
         for entry in final_plan
             .entries
@@ -603,44 +703,154 @@ fn partition_render_errors(
     (newly_oversized, fatal)
 }
 
-fn skip_oversized_paths(
-    index: &mut scan::FolderIndex,
-    excluded: &mut BTreeMap<String, scan::MarkdownFile>,
-    oversized: &mut BTreeMap<String, plan::OversizedPage>,
-    pages: Vec<plan::OversizedPage>,
-) -> bool {
-    let mut removed_any = false;
-    for page in pages {
-        if let Some(file) = index.markdown.remove(&page.path) {
-            excluded.insert(page.path.clone(), file);
-            index
-                .skipped
-                .insert(page.path.as_bytes().to_vec(), scan::SkipReason::Oversized);
-            oversized.insert(page.path.clone(), page);
-            removed_any = true;
-        }
-    }
-    removed_any
+#[derive(Default)]
+struct SkipState {
+    excluded: BTreeMap<String, scan::MarkdownFile>,
+    phase1: BTreeSet<String>,
+    oversized: BTreeMap<String, plan::OversizedPage>,
+    rescue_blocked: BTreeSet<String>,
+    last_rescued: BTreeSet<String>,
 }
 
-fn restore_excluded(
-    index: &mut scan::FolderIndex,
-    excluded: &mut BTreeMap<String, scan::MarkdownFile>,
-    oversized: &mut BTreeMap<String, plan::OversizedPage>,
-) {
-    for (path, file) in std::mem::take(excluded) {
-        index.skipped.remove(path.as_bytes());
-        index.markdown.insert(path, file);
+impl SkipState {
+    fn skip_paths(
+        &mut self,
+        index: &mut scan::FolderIndex,
+        pages: Vec<plan::OversizedPage>,
+        phase1: bool,
+    ) -> Vec<String> {
+        let mut removed = Vec::new();
+        for page in pages {
+            if let Some(file) = index.markdown.remove(&page.path) {
+                if phase1 {
+                    self.phase1.insert(page.path.clone());
+                }
+                self.excluded.insert(page.path.clone(), file);
+                index
+                    .skipped
+                    .insert(page.path.as_bytes().to_vec(), scan::SkipReason::Oversized);
+                self.oversized.insert(page.path.clone(), page.clone());
+                removed.push(page.path);
+            }
+        }
+        removed
     }
-    oversized.clear();
+
+    fn restore_all(&mut self, index: &mut scan::FolderIndex) {
+        for (path, file) in std::mem::take(&mut self.excluded) {
+            index.skipped.remove(path.as_bytes());
+            index.markdown.insert(path, file);
+        }
+        self.phase1.clear();
+        self.oversized.clear();
+        self.rescue_blocked.clear();
+        self.last_rescued.clear();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_restore_one(
+        &mut self,
+        index: &mut scan::FolderIndex,
+        id_key: &str,
+        bases: &BaseUrls,
+        live: &Live,
+        allow_restricted_removal: bool,
+        path: &str,
+        url: impl Fn(Kind, EntityId, &hierarchy::Item) -> String,
+    ) -> Option<(hierarchy::Tree, plan::Plan)> {
+        let file = self.excluded.remove(path)?;
+        let oversized = self.oversized.remove(path);
+        index.skipped.remove(path.as_bytes());
+        index.markdown.insert(path.to_owned(), file);
+        let (next_tree, problems) = hierarchy::build_partial(index, id_key);
+        if problems.is_empty() {
+            let desired = Desired::new(index, &next_tree, bases);
+            if let Ok(plan) =
+                plan::build_with_oversized(desired, live, allow_restricted_removal, &self.oversized, url)
+            {
+                return Some((next_tree, plan));
+            }
+        }
+        if let Some(file) = index.markdown.remove(path) {
+            self.excluded.insert(path.to_owned(), file);
+        }
+        if let Some(page) = oversized {
+            self.oversized.insert(path.to_owned(), page);
+        }
+        index
+            .skipped
+            .insert(path.as_bytes().to_vec(), scan::SkipReason::Oversized);
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn staged_rescue_url(
+    root: &str,
+    book_slug: &str,
+    staged_page_ids: &HashMap<String, u64>,
+    staged_chapter_slugs: &HashMap<String, String>,
+    live_slugs: &HashMap<EntityId, String>,
+    next_id_hint: u64,
+    kind: Kind,
+    id: EntityId,
+    item: &hierarchy::Item,
+) -> String {
+    match kind {
+        Kind::Page => match staged_page_ids.get(&item.identity).copied() {
+            Some(real) => format!("{root}/link/{real}"),
+            None => match id {
+                EntityId::Existing(_) => format!("{root}/link/{id}"),
+                EntityId::New(_) => format!("{root}/link/{next_id_hint}"),
+            },
+        },
+        Kind::Chapter => match staged_chapter_slugs.get(&item.identity) {
+            Some(slug) => format!("{root}/books/{book_slug}/chapter/{slug}"),
+            None => match id {
+                EntityId::Existing(_) => {
+                    let slug = live_slugs.get(&id).map_or_else(|| id.to_string(), Clone::clone);
+                    format!("{root}/books/{book_slug}/chapter/{slug}")
+                }
+                EntityId::New(_) => format!("{root}/books/{book_slug}/chapter/a"),
+            },
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rescue_excluded_pages(
+    skip: &mut SkipState,
+    index: &mut scan::FolderIndex,
+    tree: &mut hierarchy::Tree,
+    id_key: &str,
+    bases: &BaseUrls,
+    live: &Live,
+    allow_restricted_removal: bool,
+    url: impl Fn(Kind, EntityId, &hierarchy::Item) -> String,
+) -> Vec<String> {
+    let candidates: Vec<String> = skip
+        .excluded
+        .keys()
+        .filter(|path| !skip.phase1.contains(*path) && !skip.rescue_blocked.contains(*path))
+        .cloned()
+        .collect();
+    let mut rescued = Vec::new();
+    for path in candidates {
+        if let Some((next_tree, _)) =
+            skip.try_restore_one(index, id_key, bases, live, allow_restricted_removal, &path, &url)
+        {
+            *tree = next_tree;
+            rescued.push(path);
+        }
+    }
+    rescued
 }
 
 fn prepare_tree(
     index: &mut scan::FolderIndex,
     id_key: &str,
     skip_oversized: bool,
-    excluded: &mut BTreeMap<String, scan::MarkdownFile>,
-    oversized: &mut BTreeMap<String, plan::OversizedPage>,
+    skip: &mut SkipState,
 ) -> (hierarchy::Tree, Vec<hierarchy::Problem>) {
     loop {
         let (tree, problems) = hierarchy::build_partial(index, id_key);
@@ -662,7 +872,7 @@ fn prepare_tree(
         if newly_oversized.is_empty() {
             return (tree, fatal);
         }
-        skip_oversized_paths(index, excluded, oversized, newly_oversized);
+        skip.skip_paths(index, newly_oversized, true);
         if !fatal.is_empty() {
             return (tree, fatal);
         }
@@ -678,8 +888,7 @@ fn plan_converging(
     root: &str,
     state: &MirrorState,
     options: &Options<'_>,
-    excluded: &mut BTreeMap<String, scan::MarkdownFile>,
-    oversized: &mut BTreeMap<String, plan::OversizedPage>,
+    skip: &mut SkipState,
 ) -> Result<plan::Plan, Error> {
     let live_chapter_names: HashMap<EntityId, &str> = state
         .live
@@ -688,45 +897,73 @@ fn plan_converging(
         .filter(|entity| entity.record.kind == Kind::Chapter)
         .map(|entity| (EntityId::Existing(entity.record.id), entity.fields.name.as_str()))
         .collect();
+    let url = |kind: Kind, id: EntityId, item: &hierarchy::Item| match (kind, id) {
+        // Under `--skip-oversized`, use strict lower-bound URLs for newly
+        // created items (and chapters whose name is changing, which rewrites
+        // their slug in `stage_chapter`) during pre-allocation planning so
+        // symbolic `new-N` labels or stale slugs cannot prematurely prune a
+        // page that fits real IDs/slugs. Real IDs and chapter slugs are
+        // verified in `final_plan` before commit.
+        (Kind::Page, EntityId::New(_)) if options.skip_oversized => format!("{root}/link/1"),
+        (Kind::Page, _) => format!("{root}/link/{id}"),
+        (Kind::Chapter, EntityId::New(_)) if options.skip_oversized => {
+            format!("{root}/books/{}/chapter/a", state.book_slug)
+        }
+        (Kind::Chapter, _)
+            if options.skip_oversized
+                && live_chapter_names.get(&id).is_some_and(|name| *name != item.name) =>
+        {
+            format!("{root}/books/{}/chapter/a", state.book_slug)
+        }
+        (Kind::Chapter, _) => {
+            let slug = state.slugs.get(&id).map_or_else(|| id.to_string(), Clone::clone);
+            format!("{root}/books/{}/chapter/{slug}", state.book_slug)
+        }
+    };
+    let mut round_excluded: Vec<String> = Vec::new();
     loop {
         let desired = Desired::new(index, tree, bases);
         let result = plan::build_with_oversized(
             desired,
             &state.live,
             options.allow_restricted_removal,
-            oversized,
-            |kind, id, item| match (kind, id) {
-                // Under `--skip-oversized`, use strict lower-bound URLs for newly
-                // created items (and chapters whose name is changing, which rewrites
-                // their slug in `stage_chapter`) during pre-allocation planning so
-                // symbolic `new-N` labels or stale slugs cannot prematurely prune a
-                // page that fits real IDs/slugs. Real IDs and chapter slugs are
-                // verified in `final_plan` before commit.
-                (Kind::Page, EntityId::New(_)) if options.skip_oversized => format!("{root}/link/1"),
-                (Kind::Page, _) => format!("{root}/link/{id}"),
-                (Kind::Chapter, EntityId::New(_)) if options.skip_oversized => {
-                    format!("{root}/books/{}/chapter/a", state.book_slug)
-                }
-                (Kind::Chapter, _)
-                    if options.skip_oversized
-                        && live_chapter_names.get(&id).is_some_and(|name| *name != item.name) =>
-                {
-                    format!("{root}/books/{}/chapter/a", state.book_slug)
-                }
-                (Kind::Chapter, _) => {
-                    let slug = state.slugs.get(&id).map_or_else(|| id.to_string(), Clone::clone);
-                    format!("{root}/books/{}/chapter/{slug}", state.book_slug)
-                }
-            },
+            &skip.oversized,
+            url,
         );
         match result {
-            Ok(plan) => return Ok(plan),
+            Ok(mut plan) => {
+                if options.skip_oversized && !round_excluded.is_empty() {
+                    for path in round_excluded {
+                        if skip.phase1.contains(&path) || !skip.excluded.contains_key(&path) {
+                            continue;
+                        }
+                        if let Some((next_tree, bigger_plan)) = skip.try_restore_one(
+                            index,
+                            id_key,
+                            bases,
+                            &state.live,
+                            options.allow_restricted_removal,
+                            &path,
+                            url,
+                        ) {
+                            *tree = next_tree;
+                            plan = bigger_plan;
+                        }
+                    }
+                }
+                return Ok(plan);
+            }
             Err(plan::PlanError::Render(render_errors)) if options.skip_oversized => {
                 let (newly_oversized, fatal) = partition_render_errors(index, render_errors);
-                if !fatal.is_empty() || !skip_oversized_paths(index, excluded, oversized, newly_oversized) {
+                if !fatal.is_empty() {
                     return Err(Error::Plan(plan::PlanError::Render(fatal)));
                 }
-                let (next_tree, problems) = prepare_tree(index, id_key, true, excluded, oversized);
+                let removed = skip.skip_paths(index, newly_oversized, false);
+                if removed.is_empty() {
+                    return Err(Error::Plan(plan::PlanError::Render(fatal)));
+                }
+                round_excluded.extend(removed);
+                let (next_tree, problems) = prepare_tree(index, id_key, true, skip);
                 if !problems.is_empty() {
                     return Err(Error::Hierarchy(hierarchy::HierarchyError::new(problems)));
                 }
@@ -1166,50 +1403,131 @@ mod tests {
                 },
             )
             .await?;
-        let folder = tempfile::tempdir()?;
         let initial_folder = tempfile::tempdir()?;
-        let short_folder = tempfile::tempdir()?;
-        // First run creates chapter `chap` with a long slug (`very-long-initial-chapter-slug-name`).
+        let folder = tempfile::tempdir()?;
+        // First run creates two chapters WITHOUT README.md so `chap/` resolves to
+        // the Chapter entity (and its slug), not to a README page. `Chap` takes
+        // slug `chap`; `chap` collides and receives a longer suffixed slug `chap-XXX`.
+        std::fs::create_dir_all(initial_folder.path().join("Chap"))?;
+        std::fs::write(initial_folder.path().join("Chap/note.md"), "# Note 1\n")?;
         std::fs::create_dir_all(initial_folder.path().join("chap"))?;
-        std::fs::write(
-            initial_folder.path().join("chap/README.md"),
-            "# Very Long Initial Chapter Slug Name\n",
-        )?;
+        std::fs::write(initial_folder.path().join("chap/note.md"), "# Note 2\n")?;
         let base_opts = Options::default().with_skip_oversized(true);
         let slug = &book.entity.slug;
         run(&repo, &actor, slug, initial_folder.path(), &base_opts).await?;
 
-        // Competing run shortens the chapter slug to `s` while our run waits for the lock.
-        std::fs::create_dir_all(short_folder.path().join("chap"))?;
-        std::fs::write(short_folder.path().join("chap/README.md"), "# S\n")?;
+        let chapters = repo.list_visible_entities(&actor, EntityType::Chapter).await?;
+        let upper = chapters
+            .iter()
+            .find(|c| c.name == "Chap")
+            .ok_or("missing Chap")?
+            .clone();
+        let lower = chapters
+            .iter()
+            .find(|c| c.name == "chap")
+            .ok_or("missing chap")?
+            .clone();
+        assert_eq!(upper.slug, "chap");
+        assert!(
+            lower.slug.starts_with("chap-") && lower.slug.len() > "chap".len(),
+            "expected suffixed slug for colliding chapter, got {}",
+            lower.slug
+        );
+        let long_url = format!("/books/{slug}/chapter/{}", lower.slug);
+        let short_url = format!("/books/{slug}/chapter/chap");
+        assert!(long_url.len() >= short_url.len() + 4);
 
-        // Our folder has `edge.md` linking to `chap/`. Under the stale long slug
-        // (`/books/guide/chapter/very-long-initial-chapter-slug-name`, 58 B) it overflows 2 MiB
-        // and is pruned in `observed`; under the updated short slug (`/books/guide/chapter/s`, 22 B)
-        // it fits cleanly and MUST be restored and created when replanning on `current`!
+        // Our folder keeps `chap/note.md` (name unchanged -> live slug used during
+        // pre-lock planning), adds `trigger.md` so `is_unchanged` is false, and adds
+        // `edge.md` linking to chapter `chap/`. Pad `edge.md` so `long_url` overflows
+        // 2 MiB while `short_url` fits cleanly.
         std::fs::create_dir_all(folder.path().join("chap"))?;
-        std::fs::write(folder.path().join("chap/README.md"), "# S\n")?;
+        std::fs::write(folder.path().join("chap/note.md"), "# Note 2\n")?;
+        std::fs::write(folder.path().join("trigger.md"), "# Trigger\n")?;
         let link = r#"<p><a href="chap/">Chap</a></p>"#;
-        // Original href `chap/` = 5 B; short URL = 22 B (+17 B); long URL = 58 B (+53 B).
-        let pad = LIMIT - (link.len() + "<p></p>".len()) - 30;
+        let overhead = "<p></p>".len() + link.len() - "chap/".len() + short_url.len();
+        let pad = LIMIT - overhead - 1;
+        assert!(overhead + pad <= LIMIT, "must fit short chapter slug");
+        assert!(
+            overhead - short_url.len() + long_url.len() + pad > LIMIT,
+            "must overflow long chapter slug"
+        );
         std::fs::write(
             folder.path().join("edge.md"),
             format!("{link}<p>{}</p>", "x".repeat(pad)),
         )?;
 
+        // Prove `edge.md` is genuinely pruned on `observed` before the competing write.
+        let dry = run(
+            &repo,
+            &actor,
+            slug,
+            folder.path(),
+            &base_opts.clone().with_dry_run(true),
+        )
+        .await?;
+        assert_eq!(
+            dry.pages.created, 1,
+            "only trigger.md should plan on observed: {dry}"
+        );
+        assert!(
+            dry.warnings
+                .iter()
+                .any(|w| matches!(w, plan::Warning::Oversized(page) if page.path == "edge.md")),
+            "dry run must prove edge.md is pruned before competing write: {dry}"
+        );
+
+        // Competing writer frees slug `chap` and refreshes chapter `chap` so its slug
+        // shrinks from `chap-XXX` to `chap` while we wait for the domain lock.
         let report = run_before_apply(&repo, &actor, slug, folder.path(), &base_opts, async {
-            run(&repo, &actor, slug, short_folder.path(), &base_opts).await?;
+            let mut writer = repo.clone();
+            writer.mirror_write = true;
+            writer
+                .update_container(
+                    &actor,
+                    upper.key,
+                    &ContainerInput {
+                        name: "Other",
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            writer
+                .update_container(
+                    &actor,
+                    lower.key,
+                    &ContainerInput {
+                        name: "chap-tmp",
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            let refreshed = writer
+                .update_container(
+                    &actor,
+                    lower.key,
+                    &ContainerInput {
+                        name: "chap",
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            assert_eq!(refreshed.slug, "chap");
             Ok(())
         })
         .await?;
         assert_eq!(
-            report.pages.created, 1,
-            "edge.md must be restored and created: {report}"
+            report.pages.created, 2,
+            "both trigger.md and restored edge.md must be created: {report}"
         );
         assert!(
             report.warnings.is_empty(),
             "edge.md should not stay skipped after replanning: {report}"
         );
+
+        let second = run(&repo, &actor, slug, folder.path(), &base_opts).await?;
+        assert!(!second.has_changes(), "second run must be idempotent: {second}");
+        assert!(second.warnings.is_empty(), "{second}");
         Ok(())
     }
 }
