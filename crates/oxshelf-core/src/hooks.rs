@@ -92,8 +92,8 @@ pub trait DomainHook: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
-    /// Runs after a simultaneous rename cycle (such as `a <-> b`), carrying the
-    /// pre-rename rows for every entity in the cycle.
+    /// Runs after a batch of coordinated updates (such as chapter renames or swaps),
+    /// carrying the pre-update rows for every entity in the batch.
     ///
     /// The default dispatches [`EntityEvent::Updated`] for each entity in turn.
     fn on_batch_updated<'a>(

@@ -444,10 +444,6 @@ async fn run_before_apply(
             ids.insert(entry.entity, id);
             slugs.insert(entry.entity, chapter.slug);
         }
-        if !deferred_chapter_updates.is_empty() {
-            repo.emit_batch_updated(&mut tx, &deferred_chapter_updates)
-                .await?;
-        }
         for entry in staging
             .entries
             .iter()
@@ -516,6 +512,10 @@ async fn run_before_apply(
         if options.skip_oversized && is_unchanged_parts(claimed, &final_plan) {
             tx.rollback().await?;
             return Ok(final_plan.report);
+        }
+        if !deferred_chapter_updates.is_empty() {
+            repo.emit_batch_updated(&mut tx, &deferred_chapter_updates)
+                .await?;
         }
         let mut events = Vec::new();
         for entry in final_plan

@@ -2545,5 +2545,60 @@ async fn mirror_chapter_slug_swap_handles_truncated_slugs_and_fails_closed_on_ov
         .await?
         .ok_or("missing near-limit external page")?;
     assert!(unchanged_ext.html.contains(link_a));
+
+    // 3. Under `--skip-oversized`, if a new chapter `a/` exists only because of a
+    //    phase-two oversized page `a/huge.md` (linking to new chapter `../long-target/`),
+    //    deferring `emit_batch_updated` until after `final_plan` must let `a/huge.md`
+    //    be skipped so provisional chapter `a/` disappears and renaming `second` to a
+    //    longer title succeeds via slug history without a false `ResourceLimit` abort.
+    let skipped_reuser = tempfile::tempdir()?;
+    fs::create_dir_all(skipped_reuser.path().join("first"))?;
+    fs::write(
+        skipped_reuser.path().join("first/README.md"),
+        format!("# {at_title}\n"),
+    )?;
+    fs::create_dir_all(skipped_reuser.path().join("second"))?;
+    fs::write(
+        skipped_reuser.path().join("second/README.md"),
+        "# Renamed Longer Chapter Title\n",
+    )?;
+    fs::create_dir_all(skipped_reuser.path().join("long-target"))?;
+    fs::write(skipped_reuser.path().join("long-target/note.md"), "# Note\n")?;
+    fs::create_dir_all(skipped_reuser.path().join("a"))?;
+    let huge_link = r#"<p><a href="../long-target/">Target</a></p>"#;
+    let short_target = "https://wiki.example.test/books/guide/chapter/a";
+    let huge_pad =
+        LIMIT - ("<p></p>\n".len() + huge_link.len() - "../long-target/".len() + short_target.len());
+    fs::write(
+        skipped_reuser.path().join("a/huge.md"),
+        format!("{huge_link}<p>{}</p>", "h".repeat(huge_pad)),
+    )?;
+
+    let skip_opts = Options::default().with_skip_oversized(true);
+    let skipped_report = run(
+        &repo,
+        &actor,
+        &mirrored.entity.slug,
+        skipped_reuser.path(),
+        &skip_opts,
+    )
+    .await?;
+    assert_eq!(skipped_report.warnings.len(), 1, "{skipped_report}");
+    assert!(
+        matches!(&skipped_report.warnings[0], Warning::Oversized(page) if page.path == "a/huge.md"),
+        "{skipped_report}"
+    );
+    let rerun_skipped = run(
+        &repo,
+        &actor,
+        &mirrored.entity.slug,
+        skipped_reuser.path(),
+        &skip_opts,
+    )
+    .await?;
+    assert!(
+        !rerun_skipped.has_changes(),
+        "rerun after provisional chapter skip must be idempotent: {rerun_skipped}"
+    );
     Ok(())
 }
