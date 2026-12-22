@@ -147,11 +147,8 @@ impl<'a> SlugGenerator<'a> {
                 .push(") AND deleted_at IS NULL");
             // Filter ignored IDs in Rust so large mirror removal batches never
             // hit SQLite's expression-tree depth or bind-variable limits.
-            let matches: Vec<i64> = q.build_query_scalar().fetch_all(&mut *db).await?;
+            let matches: Vec<u64> = q.build_query_scalar().fetch_all(&mut *db).await?;
             let exists = matches.into_iter().any(|row_id| {
-                let Ok(row_id) = u64::try_from(row_id) else {
-                    return true;
-                };
                 except != Some(row_id) && !ignored_ids.is_some_and(|ids| ids.contains(&row_id))
             });
             if !exists {
@@ -1771,6 +1768,7 @@ impl Repository {
             books,
             (destination, priority),
             SlugOptions::default(),
+            None,
         )
         .await
     }
@@ -1785,6 +1783,7 @@ impl Repository {
         books: Option<&[u64]>,
         (destination, priority): (Option<u64>, Option<u32>),
         slug_options: SlugOptions<'_>,
+        deferred_updates: Option<&mut Vec<Entity>>,
     ) -> DomainResult<(Entity, Vec<ActivityEvent>)> {
         if key.kind == EntityType::Page {
             return Err(DomainError::Invalid("expected a container"));
@@ -1853,8 +1852,12 @@ impl Repository {
             self.edit_memberships_on(db, actor, key.id, books, false).await?;
         }
         let row = self.lock_entity(db, key).await?;
-        self.emit_entity_event(db, EntityEvent::Updated(&previous))
-            .await?;
+        if let Some(deferred) = deferred_updates {
+            deferred.push(previous);
+        } else {
+            self.emit_entity_event(db, EntityEvent::Updated(&previous))
+                .await?;
+        }
         self.save_entity_tags(db, key, input.tags()).await?;
         crate::sorting::BookSorter::new(self)
             .run_assigned_on(db, row.book_id, &[key])

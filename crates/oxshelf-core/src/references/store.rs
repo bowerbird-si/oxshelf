@@ -742,6 +742,113 @@ impl ReferenceUpdater {
         Ok(())
     }
 
+    async fn renamed_batch(
+        &self,
+        db: &mut DbConn,
+        prefix: &TablePrefix,
+        previous: &[Entity],
+    ) -> DomainResult<()> {
+        let cycle_keys: HashSet<EntityKey> = previous.iter().map(|entity| entity.key).collect();
+        let r = prefix.quoted_table(db.kind(), "references");
+        type SourceEntry = (EntityKey, Target, Target, Vec<EntityKey>, Option<u32>);
+        let mut per_source: HashMap<EntityKey, Vec<SourceEntry>> = HashMap::new();
+        for prev in previous {
+            let key = prev.key;
+            let Some(current) = content(db, prefix, key).await? else {
+                continue;
+            };
+            if current.entity.slug == prev.slug && current.entity.book_id == prev.book_id {
+                continue;
+            }
+            let old_book = slug(db, prefix, prev.book_id).await?;
+            let (Some(old), Some(new)) = (
+                path(key.kind, prev.slug.clone(), old_book.as_deref()),
+                path(
+                    key.kind,
+                    current.entity.slug.clone(),
+                    current.book_slug.as_deref(),
+                ),
+            ) else {
+                continue;
+            };
+            let old_id = old.identity();
+            let mut q = QueryBuilder::new(format!(
+                "SELECT DISTINCT from_id AS id,from_type AS type FROM {r} WHERE to_type="
+            ));
+            q.push_bind(key.kind.as_str())
+                .push(" AND to_id=")
+                .push_bind(key.id);
+            let mut sources: Vec<EntityKey> = q.build_query_as().fetch_all(&mut *db).await?;
+            if !sources.contains(&key) {
+                sources.push(key);
+            }
+            // Exclude every entity participating in this simultaneous rename cycle from
+            // `live_rivals`, since another cycle member now intentionally holds `old_id`.
+            let external_rivals: Vec<EntityKey> = live_rivals(db, prefix, &old_id, key, None)
+                .await?
+                .into_iter()
+                .filter(|rival| !cycle_keys.contains(rival))
+                .collect();
+            for source_key in sources {
+                per_source.entry(source_key).or_default().push((
+                    key,
+                    old_id.clone(),
+                    new.clone(),
+                    external_rivals.clone(),
+                    current.entity.updated_by,
+                ));
+            }
+        }
+        let mut ordered_sources: Vec<(EntityKey, Vec<SourceEntry>)> = per_source.into_iter().collect();
+        ordered_sources.sort_by_key(|(key, _)| (key.id, key.kind.as_str()));
+        for (source_key, entries) in ordered_sources {
+            if crate::mirror::store::mirrored_source_path(db, prefix, source_key)
+                .await?
+                .is_some()
+            {
+                continue;
+            }
+            let Some(source) = content(db, prefix, source_key).await? else {
+                continue;
+            };
+            let has_rivals = entries.iter().any(|(_, _, _, rivals, _)| !rivals.is_empty());
+            let source_permalinks: HashSet<EntityKey> = if has_rivals {
+                self.parser
+                    .links(&source.html)
+                    .iter()
+                    .filter_map(|href| match self.parser.target(href) {
+                        Some(Target::Permalink(id)) => Some(EntityKey::new(id, EntityType::Page)),
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                HashSet::new()
+            };
+            let mut combined = HashMap::new();
+            let mut actor = None;
+            for (target_key, old_id, new_target, rival_keys, updated_by) in entries {
+                if !rival_keys.is_empty() {
+                    let non_permalink_rivals: Vec<EntityKey> = rival_keys
+                        .into_iter()
+                        .filter(|rival| !source_permalinks.contains(rival))
+                        .collect();
+                    if source_permalinks.contains(&target_key)
+                        || has_edge_to_any(db, prefix, source_key, &non_permalink_rivals).await?
+                    {
+                        continue;
+                    }
+                }
+                actor = actor.or(updated_by);
+                combined.insert(old_id, new_target);
+            }
+            if !combined.is_empty() {
+                self.rewrite(db, prefix, &source, &combined, actor, RewriteOnLimit::Skip)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn rewrite(
         &self,
         db: &mut DbConn,
@@ -966,6 +1073,21 @@ impl DomainHook for ReferenceUpdater {
                 _ => {}
             }
             refresh(db, prefix, key, &self.parser).await
+        })
+    }
+
+    fn on_batch_updated<'a>(
+        &'a self,
+        db: &'a mut DbConn,
+        prefix: &'a TablePrefix,
+        previous: &'a [Entity],
+    ) -> HookFuture<'a> {
+        Box::pin(async move {
+            self.renamed_batch(db, prefix, previous).await?;
+            for entity in previous {
+                refresh(db, prefix, entity.key, &self.parser).await?;
+            }
+            Ok(())
         })
     }
 }

@@ -2286,3 +2286,123 @@ async fn mirror_rebinds_unchanged_html_reference_edges_when_chapter_slug_is_reus
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn mirror_chapter_slug_swap_rewrites_external_links_simultaneously() -> Result {
+    let pool = DbPool::connect(DbKind::Sqlite, "sqlite::memory:", 1).await?;
+    let prefix = Default::default();
+    schema::migrate_db(&pool, &prefix).await?;
+    let config =
+        OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("APP_URL", "https://wiki.example.test")])?;
+    let repo = Repository::new(pool, prefix)
+        .with_auth_options(&config)
+        .with_domain_hook(ReferenceUpdater::from_config(&config));
+    let actor = repo.user_context(1).await?;
+    let mirrored = repo
+        .create_book(
+            &actor,
+            &ContainerInput {
+                name: "Guide",
+                ..Default::default()
+            },
+        )
+        .await?;
+    let external = repo
+        .create_book(
+            &actor,
+            &ContainerInput {
+                name: "External",
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    let initial = tempfile::tempdir()?;
+    fs::create_dir_all(initial.path().join("first"))?;
+    fs::write(initial.path().join("first/README.md"), "# A\n")?;
+    fs::create_dir_all(initial.path().join("second"))?;
+    fs::write(initial.path().join("second/README.md"), "# B\n")?;
+    let opts = Options::default();
+    run(&repo, &actor, &mirrored.entity.slug, initial.path(), &opts).await?;
+
+    let chapters_before = repo.list_visible_entities(&actor, EntityType::Chapter).await?;
+    let first_id = chapters_before
+        .iter()
+        .find(|c| c.slug == "a")
+        .ok_or("missing chapter a")?
+        .key
+        .id;
+    let second_id = chapters_before
+        .iter()
+        .find(|c| c.slug == "b")
+        .ok_or("missing chapter b")?
+        .key
+        .id;
+
+    // External page links to BOTH chapters `a` (label Alpha) and `b` (label Beta).
+    let ext_page = repo
+        .create_page(
+            &actor,
+            external.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("CrossRefs"),
+                html: Some(concat!(
+                    r#"<p><a href="https://wiki.example.test/books/guide/chapter/a">Alpha</a> "#,
+                    r#"<a href="https://wiki.example.test/books/guide/chapter/b">Beta</a></p>"#
+                )),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    // Swap chapter titles/slugs `a <-> b` while keeping each chapter's folder identity.
+    let swapped = tempfile::tempdir()?;
+    fs::create_dir_all(swapped.path().join("first"))?;
+    fs::write(swapped.path().join("first/README.md"), "# B\n")?;
+    fs::create_dir_all(swapped.path().join("second"))?;
+    fs::write(swapped.path().join("second/README.md"), "# A\n")?;
+    run(&repo, &actor, &mirrored.entity.slug, swapped.path(), &opts).await?;
+
+    let chapters_after = repo.list_visible_entities(&actor, EntityType::Chapter).await?;
+    assert_eq!(
+        chapters_after
+            .iter()
+            .find(|c| c.key.id == first_id)
+            .map(|c| c.slug.as_str()),
+        Some("b")
+    );
+    assert_eq!(
+        chapters_after
+            .iter()
+            .find(|c| c.key.id == second_id)
+            .map(|c| c.slug.as_str()),
+        Some("a")
+    );
+
+    let refreshed = repo
+        .page(ext_page.entity.key.id)
+        .await?
+        .ok_or("missing external page")?;
+    assert!(
+        refreshed
+            .html
+            .contains(r#"<a href="https://wiki.example.test/books/guide/chapter/b">Alpha</a>"#),
+        "Alpha link must point to swapped slug `b`: {}",
+        refreshed.html
+    );
+    assert!(
+        refreshed
+            .html
+            .contains(r#"<a href="https://wiki.example.test/books/guide/chapter/a">Beta</a>"#),
+        "Beta link must point to swapped slug `a`: {}",
+        refreshed.html
+    );
+
+    let rerun = run(&repo, &actor, &mirrored.entity.slug, swapped.path(), &opts).await?;
+    assert!(
+        !rerun.has_changes(),
+        "rerun after swap must be idempotent: {rerun}"
+    );
+    Ok(())
+}

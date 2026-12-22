@@ -91,6 +91,25 @@ pub trait DomainHook: Send + Sync {
     ) -> HookFuture<'a> {
         Box::pin(async { Ok(()) })
     }
+
+    /// Runs after a simultaneous rename cycle (such as `a <-> b`), carrying the
+    /// pre-rename rows for every entity in the cycle.
+    ///
+    /// The default dispatches [`EntityEvent::Updated`] for each entity in turn.
+    fn on_batch_updated<'a>(
+        &'a self,
+        db: &'a mut DbConn,
+        prefix: &'a TablePrefix,
+        previous: &'a [Entity],
+    ) -> HookFuture<'a> {
+        Box::pin(async move {
+            for entity in previous {
+                self.on_entity_event(db, prefix, EntityEvent::Updated(entity))
+                    .await?;
+            }
+            Ok(())
+        })
+    }
 }
 
 /// A transaction bound to a specific [`Repository`] that already holds its
@@ -221,6 +240,17 @@ impl Repository {
         crate::knowledge_graph::wikilinks::on_event(db, &self.prefix, event).await?;
         for hook in self.domain_hooks.iter() {
             hook.on_entity_event(db, &self.prefix, event).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn emit_batch_updated(&self, db: &mut DbConn, previous: &[Entity]) -> DomainResult<()> {
+        for entity in previous {
+            crate::knowledge_graph::wikilinks::on_event(db, &self.prefix, EntityEvent::Updated(entity))
+                .await?;
+        }
+        for hook in self.domain_hooks.iter() {
+            hook.on_batch_updated(db, &self.prefix, previous).await?;
         }
         Ok(())
     }

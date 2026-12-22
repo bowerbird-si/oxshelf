@@ -377,9 +377,11 @@ async fn run_before_apply(
             }
         }
         // Order renames so chapters releasing a slug targeted by another rename run
-        // first, while `ignored_chapter_ids` lets any true swap cycles still allocate
-        // against the final chapter namespace without colliding on stale slugs.
+        // first; remaining chapters form rename cycles (e.g. `a <-> b`), whose
+        // Updated hooks are dispatched together via `emit_batch_updated` so external
+        // links rewrite simultaneously instead of colliding mid-swap.
         let mut ordered_renaming = Vec::with_capacity(renaming_chapters.len());
+        let mut cyclic_renaming = Vec::new();
         let mut remaining = renaming_chapters;
         while !remaining.is_empty() {
             let held_slugs: HashSet<String> = remaining
@@ -399,7 +401,7 @@ async fn run_before_apply(
                 }
             }
             if !progressed {
-                ordered_renaming.extend(next_remaining);
+                cyclic_renaming = next_remaining;
                 break;
             }
             remaining = next_remaining;
@@ -407,11 +409,7 @@ async fn run_before_apply(
         let mut ids = HashMap::new();
         let mut activities = Vec::new();
         let mut attempt_max_id: u64 = 0;
-        let chapter_entries = ordered_renaming
-            .into_iter()
-            .chain(other_existing_chapters)
-            .chain(created_chapters);
-        for entry in chapter_entries {
+        for entry in ordered_renaming {
             let slug_key = (entry.record.identity.clone(), entry.fields.name.clone());
             let min_slug = options
                 .skip_oversized
@@ -428,14 +426,75 @@ async fn run_before_apply(
                 book_id,
                 entry,
                 slug_options,
+                None,
                 &mut activities,
             )
             .await?;
             if let EntityId::Existing(existing_id) = entry.entity {
-                // Once staged, this chapter's final slug must be visible to
-                // subsequent chapters in the same run.
                 ignored_chapter_ids.remove(&existing_id);
             }
+            let chapter = repo
+                .lock_entity(&mut tx, EntityKey::new(id, EntityType::Chapter))
+                .await?;
+            ids.insert(entry.entity, id);
+            slugs.insert(entry.entity, chapter.slug);
+        }
+        let mut deferred_chapter_updates = Vec::with_capacity(cyclic_renaming.len());
+        for entry in cyclic_renaming {
+            let slug_key = (entry.record.identity.clone(), entry.fields.name.clone());
+            let min_slug = options
+                .skip_oversized
+                .then(|| min_chapter_slugs.get(&slug_key).map(String::as_str))
+                .flatten();
+            let slug_options = SlugOptions {
+                ignored_ids: Some(&ignored_chapter_ids),
+                min_slug,
+            };
+            let id = stage_chapter(
+                &repo,
+                &mut tx,
+                &actor,
+                book_id,
+                entry,
+                slug_options,
+                Some(&mut deferred_chapter_updates),
+                &mut activities,
+            )
+            .await?;
+            if let EntityId::Existing(existing_id) = entry.entity {
+                ignored_chapter_ids.remove(&existing_id);
+            }
+            let chapter = repo
+                .lock_entity(&mut tx, EntityKey::new(id, EntityType::Chapter))
+                .await?;
+            ids.insert(entry.entity, id);
+            slugs.insert(entry.entity, chapter.slug);
+        }
+        if !deferred_chapter_updates.is_empty() {
+            repo.emit_batch_updated(&mut tx, &deferred_chapter_updates)
+                .await?;
+        }
+        for entry in other_existing_chapters.into_iter().chain(created_chapters) {
+            let slug_key = (entry.record.identity.clone(), entry.fields.name.clone());
+            let min_slug = options
+                .skip_oversized
+                .then(|| min_chapter_slugs.get(&slug_key).map(String::as_str))
+                .flatten();
+            let slug_options = SlugOptions {
+                ignored_ids: Some(&ignored_chapter_ids),
+                min_slug,
+            };
+            let id = stage_chapter(
+                &repo,
+                &mut tx,
+                &actor,
+                book_id,
+                entry,
+                slug_options,
+                None,
+                &mut activities,
+            )
+            .await?;
             if entry.action == Action::Create {
                 attempt_max_id = attempt_max_id.max(id);
             }
@@ -709,7 +768,7 @@ async fn run_before_apply(
             }
             let mut scheduled: HashSet<EntityKey> = HashSet::new();
             for old_id in rebound_old_chapters {
-                let sources: Vec<i64> = crate::db::query_scalar(AssertSqlSafe(format!(
+                let sources: Vec<u64> = crate::db::query_scalar(AssertSqlSafe(format!(
                     "SELECT DISTINCT from_id FROM {refs_table} WHERE from_type=? AND to_type=? AND to_id=?"
                 )))
                 .bind(EntityType::Page.as_str())
@@ -717,10 +776,7 @@ async fn run_before_apply(
                 .bind(old_id)
                 .fetch_all(&mut *tx)
                 .await?;
-                for from_id in sources {
-                    let Ok(page_id) = u64::try_from(from_id) else {
-                        continue;
-                    };
+                for page_id in sources {
                     if !mirrored_page_ids.contains(&page_id) {
                         continue;
                     }
@@ -1213,6 +1269,7 @@ async fn snapshot(
     Ok((live, slugs))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stage_chapter(
     repo: &Repository,
     db: &mut DbConn,
@@ -1220,6 +1277,7 @@ async fn stage_chapter(
     book: u64,
     entry: &Entry,
     slug_options: SlugOptions<'_>,
+    deferred_updates: Option<&mut Vec<Entity>>,
     activities: &mut Vec<ActivityEvent>,
 ) -> DomainResult<u64> {
     let description = has(entry, Field::Description).then_some(entry.fields.description.as_str());
@@ -1247,6 +1305,7 @@ async fn stage_chapter(
                     None,
                     (None, priority),
                     slug_options,
+                    deferred_updates,
                 )
                 .await?;
             activities.extend(edits);
