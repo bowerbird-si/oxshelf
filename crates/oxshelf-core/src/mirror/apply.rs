@@ -21,7 +21,7 @@ use crate::{
     activity::ActivityEvent,
     auth::UserContext,
     db::{DbConn, query_as, query_scalar},
-    entities::{ContainerPatch, ContainerWrite, SlugGenerator, SlugOptions},
+    entities::{ContainerPatch, ContainerWrite, SlugOptions},
     hooks::EntityEvent,
     models::{Entity, EntityKey, EntityType},
     permissions::{JointPermissionBuilder, Permission, PermissionApplicator},
@@ -376,71 +376,15 @@ async fn run_before_apply(
                 other_existing_chapters.push(entry);
             }
         }
-        // Order renames so chapters releasing a slug targeted by another rename run
-        // first; remaining chapters form rename cycles (e.g. `a <-> b`), whose
-        // Updated hooks are dispatched together via `emit_batch_updated` so external
-        // links rewrite simultaneously instead of colliding mid-swap.
-        let mut ordered_renaming = Vec::with_capacity(renaming_chapters.len());
-        let mut cyclic_renaming = Vec::new();
-        let mut remaining = renaming_chapters;
-        while !remaining.is_empty() {
-            let held_slugs: HashSet<String> = remaining
-                .iter()
-                .filter_map(|e| pre_stage_slugs.get(&e.entity).map(|s| s.to_ascii_lowercase()))
-                .collect();
-            let mut progressed = false;
-            let mut next_remaining = Vec::new();
-            for entry in remaining {
-                let target = SlugGenerator::slugify(&entry.fields.name).to_ascii_lowercase();
-                let own = pre_stage_slugs.get(&entry.entity).map(|s| s.to_ascii_lowercase());
-                if !held_slugs.contains(&target) || own.as_deref() == Some(target.as_str()) {
-                    ordered_renaming.push(entry);
-                    progressed = true;
-                } else {
-                    next_remaining.push(entry);
-                }
-            }
-            if !progressed {
-                cyclic_renaming = next_remaining;
-                break;
-            }
-            remaining = next_remaining;
-        }
+        // Stage every existing renaming chapter against the final chapter namespace
+        // (deferring Updated hooks until all renamed and created chapters hold their
+        // final slugs) so out-of-order renames, 191-char truncated slugs, and cycles
+        // like `a <-> b` all dispatch simultaneously via `emit_batch_updated`.
         let mut ids = HashMap::new();
         let mut activities = Vec::new();
         let mut attempt_max_id: u64 = 0;
-        for entry in ordered_renaming {
-            let slug_key = (entry.record.identity.clone(), entry.fields.name.clone());
-            let min_slug = options
-                .skip_oversized
-                .then(|| min_chapter_slugs.get(&slug_key).map(String::as_str))
-                .flatten();
-            let slug_options = SlugOptions {
-                ignored_ids: Some(&ignored_chapter_ids),
-                min_slug,
-            };
-            let id = stage_chapter(
-                &repo,
-                &mut tx,
-                &actor,
-                book_id,
-                entry,
-                slug_options,
-                None,
-                &mut activities,
-            )
-            .await?;
-            if let EntityId::Existing(existing_id) = entry.entity {
-                ignored_chapter_ids.remove(&existing_id);
-            }
-            let chapter = repo
-                .lock_entity(&mut tx, EntityKey::new(id, EntityType::Chapter))
-                .await?;
-            ids.insert(entry.entity, id);
-            slugs.insert(entry.entity, chapter.slug);
-        }
-        let mut deferred_chapter_updates = Vec::with_capacity(cyclic_renaming.len());
-        for entry in cyclic_renaming {
+        let mut deferred_chapter_updates = Vec::with_capacity(renaming_chapters.len());
+        for entry in renaming_chapters {
             let slug_key = (entry.record.identity.clone(), entry.fields.name.clone());
             let min_slug = options
                 .skip_oversized
@@ -469,10 +413,6 @@ async fn run_before_apply(
                 .await?;
             ids.insert(entry.entity, id);
             slugs.insert(entry.entity, chapter.slug);
-        }
-        if !deferred_chapter_updates.is_empty() {
-            repo.emit_batch_updated(&mut tx, &deferred_chapter_updates)
-                .await?;
         }
         for entry in other_existing_chapters.into_iter().chain(created_chapters) {
             let slug_key = (entry.record.identity.clone(), entry.fields.name.clone());
@@ -503,6 +443,10 @@ async fn run_before_apply(
                 .await?;
             ids.insert(entry.entity, id);
             slugs.insert(entry.entity, chapter.slug);
+        }
+        if !deferred_chapter_updates.is_empty() {
+            repo.emit_batch_updated(&mut tx, &deferred_chapter_updates)
+                .await?;
         }
         for entry in staging
             .entries

@@ -750,7 +750,7 @@ impl ReferenceUpdater {
     ) -> DomainResult<()> {
         let cycle_keys: HashSet<EntityKey> = previous.iter().map(|entity| entity.key).collect();
         let r = prefix.quoted_table(db.kind(), "references");
-        type SourceEntry = (EntityKey, Target, Target, Vec<EntityKey>, Option<u32>);
+        type SourceEntry = (EntityKey, Target, Target, Vec<EntityKey>, bool, Option<u32>);
         let mut per_source: HashMap<EntityKey, Vec<SourceEntry>> = HashMap::new();
         for prev in previous {
             let key = prev.key;
@@ -782,10 +782,13 @@ impl ReferenceUpdater {
             if !sources.contains(&key) {
                 sources.push(key);
             }
-            // Exclude every entity participating in this simultaneous rename cycle from
-            // `live_rivals`, since another cycle member now intentionally holds `old_id`.
-            let external_rivals: Vec<EntityKey> = live_rivals(db, prefix, &old_id, key, None)
-                .await?
+            // If another live entity now holds `old_id`, slug history cannot fall back
+            // to `key` because live slug resolution takes precedence over history.
+            // Exclude entities in this simultaneous batch from rival suppression while
+            // marking `old_slug_reused` so an oversized rewrite fails the transaction.
+            let all_live_rivals = live_rivals(db, prefix, &old_id, key, None).await?;
+            let old_slug_reused = !all_live_rivals.is_empty();
+            let external_rivals: Vec<EntityKey> = all_live_rivals
                 .into_iter()
                 .filter(|rival| !cycle_keys.contains(rival))
                 .collect();
@@ -795,6 +798,7 @@ impl ReferenceUpdater {
                     old_id.clone(),
                     new.clone(),
                     external_rivals.clone(),
+                    old_slug_reused,
                     current.entity.updated_by,
                 ));
             }
@@ -811,7 +815,7 @@ impl ReferenceUpdater {
             let Some(source) = content(db, prefix, source_key).await? else {
                 continue;
             };
-            let has_rivals = entries.iter().any(|(_, _, _, rivals, _)| !rivals.is_empty());
+            let has_rivals = entries.iter().any(|(_, _, _, rivals, _, _)| !rivals.is_empty());
             let source_permalinks: HashSet<EntityKey> = if has_rivals {
                 self.parser
                     .links(&source.html)
@@ -826,7 +830,8 @@ impl ReferenceUpdater {
             };
             let mut combined = HashMap::new();
             let mut actor = None;
-            for (target_key, old_id, new_target, rival_keys, updated_by) in entries {
+            let mut require_rewrite = false;
+            for (target_key, old_id, new_target, rival_keys, old_slug_reused, updated_by) in entries {
                 if !rival_keys.is_empty() {
                     let non_permalink_rivals: Vec<EntityKey> = rival_keys
                         .into_iter()
@@ -839,10 +844,16 @@ impl ReferenceUpdater {
                     }
                 }
                 actor = actor.or(updated_by);
+                require_rewrite |= old_slug_reused;
                 combined.insert(old_id, new_target);
             }
             if !combined.is_empty() {
-                self.rewrite(db, prefix, &source, &combined, actor, RewriteOnLimit::Skip)
+                let on_limit = if require_rewrite {
+                    RewriteOnLimit::Error
+                } else {
+                    RewriteOnLimit::Skip
+                };
+                self.rewrite(db, prefix, &source, &combined, actor, on_limit)
                     .await?;
             }
         }

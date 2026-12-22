@@ -2406,3 +2406,144 @@ async fn mirror_chapter_slug_swap_rewrites_external_links_simultaneously() -> Re
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn mirror_chapter_slug_swap_handles_truncated_slugs_and_fails_closed_on_oversized_referrer() -> Result {
+    const LIMIT: usize = 2 * 1024 * 1024;
+    let pool = DbPool::connect(DbKind::Sqlite, "sqlite::memory:", 1).await?;
+    let prefix = Default::default();
+    schema::migrate_db(&pool, &prefix).await?;
+    let config =
+        OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("APP_URL", "https://wiki.example.test")])?;
+    let repo = Repository::new(pool, prefix)
+        .with_auth_options(&config)
+        .with_domain_hook(ReferenceUpdater::from_config(&config));
+    let actor = repo.user_context(1).await?;
+    let mirrored = repo
+        .create_book(
+            &actor,
+            &ContainerInput {
+                name: "Guide",
+                ..Default::default()
+            },
+        )
+        .await?;
+    let external = repo
+        .create_book(
+            &actor,
+            &ContainerInput {
+                name: "External",
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    // 1. Swapping `A` with a 65-`@` title (slugify produces 194 chars, truncated to 191
+    //    chars on storage) must still rewrite external links to both chapters simultaneously.
+    let at_title = "@".repeat(65);
+    let initial = tempfile::tempdir()?;
+    fs::create_dir_all(initial.path().join("first"))?;
+    fs::write(initial.path().join("first/README.md"), "# A\n")?;
+    fs::create_dir_all(initial.path().join("second"))?;
+    fs::write(initial.path().join("second/README.md"), format!("# {at_title}\n"))?;
+    let opts = Options::default();
+    run(&repo, &actor, &mirrored.entity.slug, initial.path(), &opts).await?;
+
+    let chapters_before = repo.list_visible_entities(&actor, EntityType::Chapter).await?;
+    let long_slug = chapters_before
+        .iter()
+        .find(|c| c.slug != "a")
+        .ok_or("missing long chapter")?
+        .slug
+        .clone();
+    assert_eq!(long_slug.len(), 191);
+
+    let ext_both = repo
+        .create_page(
+            &actor,
+            external.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("TruncatedSwap"),
+                html: Some(&format!(
+                    r#"<p><a href="https://wiki.example.test/books/guide/chapter/a">Short</a> <a href="https://wiki.example.test/books/guide/chapter/{long_slug}">Long</a></p>"#
+                )),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    let swapped = tempfile::tempdir()?;
+    fs::create_dir_all(swapped.path().join("first"))?;
+    fs::write(swapped.path().join("first/README.md"), format!("# {at_title}\n"))?;
+    fs::create_dir_all(swapped.path().join("second"))?;
+    fs::write(swapped.path().join("second/README.md"), "# A\n")?;
+    run(&repo, &actor, &mirrored.entity.slug, swapped.path(), &opts).await?;
+
+    let refreshed = repo
+        .page(ext_both.entity.key.id)
+        .await?
+        .ok_or("missing external page")?;
+    assert!(
+        refreshed.html.contains(&format!(
+            r#"<a href="https://wiki.example.test/books/guide/chapter/{long_slug}">Short</a>"#
+        )),
+        "Short link must move to truncated 191-char slug: {}",
+        refreshed.html
+    );
+    assert!(
+        refreshed
+            .html
+            .contains(r#"<a href="https://wiki.example.test/books/guide/chapter/a">Long</a>"#),
+        "Long link must move to `a`: {}",
+        refreshed.html
+    );
+
+    // 2. Add an external page near 2 MiB linking ONLY to `a` (currently `second`),
+    //    and attempt to swap `a` back with the 191-char slug (currently `first`).
+    //    Because `first` would take live slug `a`, leaving the oversized external page
+    //    unrewritten would redirect it to the wrong chapter — so the swap must fail closed.
+    let link_a = r#"<p><a href="https://wiki.example.test/books/guide/chapter/a">Target</a></p>"#;
+    let pad = LIMIT - (link_a.len() + "<p></p>".len()) - 2;
+    let ext_near_limit = repo
+        .create_page(
+            &actor,
+            external.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("NearLimitSwap"),
+                html: Some(&format!("{link_a}<p>{}</p>", "x".repeat(pad))),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    let err = run(&repo, &actor, &mirrored.entity.slug, initial.path(), &opts)
+        .await
+        .expect_err("swap must fail closed when a required external link rewrite exceeds the limit");
+    assert!(
+        matches!(
+            err,
+            MirrorError::Domain(DomainError::Html(
+                laravel_rust_purifier::PurifierError::ResourceLimit
+            ))
+        ),
+        "expected ResourceLimit abort, got: {err}"
+    );
+    // Verify the transaction rolled back cleanly: chapter `second` still holds `a`
+    // and the external page still points to `a`.
+    let chapters_after = repo.list_visible_entities(&actor, EntityType::Chapter).await?;
+    assert_eq!(
+        chapters_after
+            .iter()
+            .find(|c| c.slug == "a")
+            .map(|c| c.name.as_str()),
+        Some("A")
+    );
+    let unchanged_ext = repo
+        .page(ext_near_limit.entity.key.id)
+        .await?
+        .ok_or("missing near-limit external page")?;
+    assert!(unchanged_ext.html.contains(link_a));
+    Ok(())
+}
