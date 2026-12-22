@@ -1092,6 +1092,88 @@ pub fn build(
     build_with_oversized(desired, live, allow_restricted_removal, &BTreeMap::new(), url)
 }
 
+pub(super) fn build_staging(
+    desired: Desired<'_>,
+    live: &Live,
+    allow_restricted_removal: bool,
+) -> Result<Plan, PlanError> {
+    let Desired { tree, bases, .. } = desired;
+    let records = live
+        .entities
+        .iter()
+        .map(|entity| entity.record.clone())
+        .collect::<Vec<_>>();
+    let assignment = matching::assign(&tree.items, &records);
+    let mut removals = assignment
+        .removals
+        .iter()
+        .map(|&i| Removal {
+            kind: records[i].kind,
+            id: records[i].id,
+            source_path: records[i].source_path.clone(),
+            restricted: live.entities[i].restricted,
+        })
+        .collect::<Vec<_>>();
+    removals.sort_by(|a, b| a.source_path.cmp(&b.source_path).then_with(|| a.id.cmp(&b.id)));
+    if !allow_restricted_removal {
+        let restricted = removals
+            .iter()
+            .filter(|item| item.restricted)
+            .cloned()
+            .collect::<Vec<_>>();
+        if !restricted.is_empty() {
+            return Err(PlanError::Restricted(restricted));
+        }
+    }
+    let entities: Vec<_> = assignment
+        .existing
+        .iter()
+        .enumerate()
+        .map(|(i, old)| old.map_or(EntityId::New(i), |old| EntityId::Existing(records[old].id)))
+        .collect();
+    let mut entries = Vec::with_capacity(tree.items.len());
+    for (i, item) in tree.items.iter().enumerate() {
+        let record = Source {
+            identity: item.identity.clone(),
+            kind: item.kind,
+            source_path: item.source_path.clone(),
+            source_hash: item.source_hash,
+        };
+        let fields = Fields {
+            name: item.name.clone(),
+            description: if item.kind == Kind::Chapter {
+                item.description.clone()
+            } else {
+                String::new()
+            },
+            html: String::new(),
+            tags: item.tags.clone(),
+            status: item.status,
+            front_matter: item.front_matter.clone(),
+            placement: placement(live.book, item, &entities),
+            source_url: if item.source_hash.is_some() {
+                bases.source_url(&item.source_path)
+            } else {
+                None
+            },
+        };
+        let action = assignment.existing[i].map_or(Action::Create, |old| {
+            action(&live.entities[old], &record, &fields)
+        });
+        entries.push(Entry {
+            entity: entities[i],
+            action,
+            record,
+            fields,
+        });
+    }
+    Ok(Plan {
+        entries,
+        removals,
+        report: Report::default(),
+    })
+}
+
 pub(super) fn build_with_oversized(
     desired: Desired<'_>,
     live: &Live,

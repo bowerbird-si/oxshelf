@@ -1609,11 +1609,12 @@ async fn skip_oversized_preserves_idempotence_across_sqlite_id_digit_boundary() 
     let folder = tempfile::tempdir()?;
     fs::write(folder.path().join("target.md"), "# Target\n")?;
     // `edge.md` sorts before `target.md`, so Pass 1 allocates `edge.md` = 9 and
-    // `target.md` = 10. Pad `edge.md` to fit exact `LIMIT` with `/link/9` (1 digit)
-    // and overflow to `LIMIT + 1` with `/link/10` (2 digits).
+    // `target.md` = 10. Pad `edge.md` to fit exact `LIMIT` with `/link/9` (1 digit,
+    // including the trailing `\n` from Markdown rendering) and overflow to
+    // `LIMIT + 1` with `/link/10` (2 digits).
     let link = r#"<p><a href="target.md">T</a></p>"#;
     let url_1 = "https://wiki.example.test/link/9";
-    let overhead = "<p></p>".len() + link.len() - "target.md".len() + url_1.len();
+    let overhead = "<p></p>\n".len() + link.len() - "target.md".len() + url_1.len();
     let pad = LIMIT - overhead;
     fs::write(
         folder.path().join("edge.md"),
@@ -1621,6 +1622,18 @@ async fn skip_oversized_preserves_idempotence_across_sqlite_id_digit_boundary() 
     )?;
 
     let skip_opts = Options::default().with_skip_oversized(true);
+    // Dry run uses lower-bound 1-digit `/link/2`, proving `edge.md` fits any 1-digit ID.
+    let dry = run(
+        &repo,
+        &actor,
+        &book.entity.slug,
+        folder.path(),
+        &skip_opts.clone().with_dry_run(true),
+    )
+    .await?;
+    assert_eq!(dry.pages.created, 2, "edge.md must fit 1-digit IDs: {dry}");
+    assert!(dry.warnings.is_empty(), "{dry}");
+
     let first = run(&repo, &actor, &book.entity.slug, folder.path(), &skip_opts).await?;
     assert_eq!(first.pages.created, 1, "only target.md should commit: {first}");
     assert!(
@@ -1648,7 +1661,162 @@ async fn skip_oversized_preserves_idempotence_across_sqlite_id_digit_boundary() 
 }
 
 #[tokio::test]
-async fn skip_oversized_rescues_page_whose_link_target_was_simultaneously_skipped_in_final_plan() -> Result {
+async fn skip_oversized_terminates_and_stays_idempotent_on_cyclic_chapters_and_chains() -> Result {
+    const LIMIT: usize = 2 * 1024 * 1024;
+    let pool = DbPool::connect(DbKind::Sqlite, "sqlite::memory:", 1).await?;
+    let prefix = Default::default();
+    schema::migrate_db(&pool, &prefix).await?;
+    let config =
+        OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("APP_URL", "https://wiki.example.test")])?;
+    let repo = Repository::new(pool.clone(), prefix.clone()).with_auth_options(&config);
+    let actor = repo.user_context(1).await?;
+
+    // 1. Cyclic chapters A -> B -> C -> A plus A -> D, padded to fit `/chapter/a`
+    //    but overflow real chapter slugs (`alpha-chapter`, `beta-chapter`, `gamma-chapter`).
+    let cyclic_book = repo
+        .create_book(
+            &actor,
+            &ContainerInput {
+                name: "Cyclic",
+                ..Default::default()
+            },
+        )
+        .await?;
+    let mut seq_tx = pool.begin_write().await?;
+    while seq_tx.allocate_sqlite_entity_id(&prefix).await? < 9 {}
+    seq_tx.commit().await?;
+
+    let cyclic_dir = tempfile::tempdir()?;
+    fs::create_dir_all(cyclic_dir.path().join("alpha-chapter"))?;
+    fs::create_dir_all(cyclic_dir.path().join("beta-chapter"))?;
+    fs::create_dir_all(cyclic_dir.path().join("gamma-chapter"))?;
+    let short_chap = "https://wiki.example.test/books/cyclic/chapter/a";
+    let link_to = |rel: &str| format!(r#"<p><a href="{rel}">Next</a></p>"#);
+    // D fits exact LIMIT at `/link/1` (including trailing `\n`), overflows at 2-digit real IDs.
+    let d_link = r#"<p><a href="d.md">D</a></p>"#;
+    let url_1 = "https://wiki.example.test/link/1";
+    let pad_d = LIMIT - ("<p></p>\n".len() + d_link.len() - "d.md".len() + url_1.len());
+    fs::write(
+        cyclic_dir.path().join("d.md"),
+        format!("{d_link}<p>{}</p>", "d".repeat(pad_d)),
+    )?;
+    // A links to B (`../beta-chapter/`) and D (`../d.md`), overflowing even `/chapter/a` + `/link/1`,
+    // while B and C fit `/chapter/a` and overflow real slugs (`beta-chapter`, `gamma-chapter`, `alpha-chapter`).
+    let a_links = format!(
+        "{}{}",
+        link_to("../beta-chapter/"),
+        r#"<p><a href="../d.md">D</a></p>"#
+    );
+    let a_min = "<p></p>\n".len() + a_links.len() - "../beta-chapter/".len() - "../d.md".len()
+        + short_chap.len()
+        + url_1.len();
+    fs::write(
+        cyclic_dir.path().join("alpha-chapter/page.md"),
+        format!("{a_links}<p>{}</p>", "a".repeat(LIMIT - a_min + 2)),
+    )?;
+    for (dir, target) in [
+        ("beta-chapter/page.md", "../gamma-chapter/"),
+        ("gamma-chapter/page.md", "../alpha-chapter/"),
+    ] {
+        let link = link_to(target);
+        let min_len = "<p></p>\n".len() + link.len() - target.len() + short_chap.len();
+        fs::write(
+            cyclic_dir.path().join(dir),
+            format!("{link}<p>{}</p>", "c".repeat(LIMIT - min_len)),
+        )?;
+    }
+
+    let skip_opts = Options::default().with_skip_oversized(true);
+    let dry = run(
+        &repo,
+        &actor,
+        &cyclic_book.entity.slug,
+        cyclic_dir.path(),
+        &skip_opts.clone().with_dry_run(true),
+    )
+    .await?;
+    assert_eq!(
+        dry.pages.created, 3,
+        "B, C, and D must fit lower-bound URLs while A overflows: {dry}"
+    );
+    assert_eq!(dry.warnings.len(), 1, "{dry}");
+
+    let first = run(
+        &repo,
+        &actor,
+        &cyclic_book.entity.slug,
+        cyclic_dir.path(),
+        &skip_opts,
+    )
+    .await?;
+    assert_eq!(first.pages.created, 0, "all four cyclic pages overflow: {first}");
+    assert_eq!(first.warnings.len(), 4, "{first}");
+    let second = run(
+        &repo,
+        &actor,
+        &cyclic_book.entity.slug,
+        cyclic_dir.path(),
+        &skip_opts,
+    )
+    .await?;
+    assert!(!second.has_changes(), "cyclic rerun must be idempotent: {second}");
+    assert_eq!(second.warnings.len(), 4, "{second}");
+
+    // 2. Chained links `a.md -> b.md -> c.md -> d.md` with 2-digit IDs:
+    //    `a.md` overflows even `/link/1`; `b.md` and `c.md` fit 1-digit IDs only.
+    //    Run 1 and Run 2 must pick the exact same survivors (`d.md` only).
+    let chain_book = repo
+        .create_book(
+            &actor,
+            &ContainerInput {
+                name: "Chain",
+                ..Default::default()
+            },
+        )
+        .await?;
+    let chain_dir = tempfile::tempdir()?;
+    fs::write(chain_dir.path().join("d.md"), "# D\n")?;
+    let link_b = r#"<p><a href="b.md">B</a></p>"#;
+    let pad_a = LIMIT - ("<p></p>\n".len() + link_b.len() - "b.md".len() + url_1.len()) + 2;
+    fs::write(
+        chain_dir.path().join("a.md"),
+        format!("{link_b}<p>{}</p>", "a".repeat(pad_a)),
+    )?;
+    for (file, target) in [("b.md", "c.md"), ("c.md", "d.md")] {
+        let link = format!(r#"<p><a href="{target}">T</a></p>"#);
+        let pad = LIMIT - ("<p></p>\n".len() + link.len() - target.len() + url_1.len());
+        fs::write(
+            chain_dir.path().join(file),
+            format!("{link}<p>{}</p>", "x".repeat(pad)),
+        )?;
+    }
+
+    let c1 = run(
+        &repo,
+        &actor,
+        &chain_book.entity.slug,
+        chain_dir.path(),
+        &skip_opts,
+    )
+    .await?;
+    assert_eq!(c1.pages.created, 1, "only d.md should commit on run 1: {c1}");
+    assert_eq!(c1.warnings.len(), 3, "{c1}");
+    let c2 = run(
+        &repo,
+        &actor,
+        &chain_book.entity.slug,
+        chain_dir.path(),
+        &skip_opts,
+    )
+    .await?;
+    assert!(!c2.has_changes(), "chained rerun must be idempotent: {c2}");
+    assert_eq!(c2.pages.unchanged, 1, "{c2}");
+    assert_eq!(c2.warnings.len(), 3, "{c2}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn skip_oversized_keeps_existing_page_when_skipped_new_target_grows_across_runs() -> Result {
     const LIMIT: usize = 2 * 1024 * 1024;
     let pool = DbPool::connect(DbKind::Sqlite, "sqlite::memory:", 1).await?;
     let prefix = Default::default();
@@ -1661,52 +1829,48 @@ async fn skip_oversized_rescues_page_whose_link_target_was_simultaneously_skippe
         .create_book(
             &actor,
             &ContainerInput {
-                name: "Rescue",
+                name: "Existing",
                 ..Default::default()
             },
         )
         .await?;
-    // Advance SQLite allocator past 9 so newly created pages get 2-digit IDs (>= 10).
+    // Advance SQLite allocator so next entity ID is 9.
     let mut seq_tx = pool.begin_write().await?;
-    while seq_tx.allocate_sqlite_entity_id(&prefix).await? < 9 {}
+    while seq_tx.allocate_sqlite_entity_id(&prefix).await? < 8 {}
     seq_tx.commit().await?;
 
     let folder = tempfile::tempdir()?;
-    fs::write(folder.path().join("c.md"), "# C\n")?;
-    // `s.md` links to `c.md`: fits `/link/1` (lower-bound planning) but overflows
-    // with any 2-digit ID (`/link/10`+) in `final_plan`.
-    let link_c = r#"<p><a href="c.md">C</a></p>"#;
-    let url_1 = "https://wiki.example.test/link/1";
-    let pad_s = LIMIT - ("<p></p>".len() + link_c.len() - "c.md".len() + url_1.len());
+    // `a_other.md` (ID 9) -> `target.md` (ID 10): overflows on Pass 0.
+    // `z.md` (ID 11) -> `a_other.md`: fits `/link/9` on Run 1 Pass 0, commits in Pass 1
+    // with `a_other.md` skipped. On Run 2, `a_other.md` gets a 2-digit trial ID (>= 14)
+    // which would overflow `z.md` too — preferring `New` exclusions keeps `z.md` intact!
+    fs::write(folder.path().join("target.md"), "# Target\n")?;
+    let link_target = r#"<p><a href="target.md">T</a></p>"#;
+    let url_9 = "https://wiki.example.test/link/9";
+    let pad_other = LIMIT - ("<p></p>\n".len() + link_target.len() - "target.md".len() + url_9.len());
     fs::write(
-        folder.path().join("s.md"),
-        format!("{link_c}<p>{}</p>", "s".repeat(pad_s)),
+        folder.path().join("a_other.md"),
+        format!("{link_target}<p>{}</p>", "o".repeat(pad_other)),
     )?;
-    // `p.md` links to `s.md`: also fits `/link/1` and overflows `/link/10`+ in Pass 1
-    // alongside `s.md`, but once `s.md` is skipped its link degrades to plain text
-    // (`<p>S</p>`) and `p.md` fits cleanly!
-    let link_s = r#"<p><a href="s.md">S</a></p>"#;
-    let pad_p = LIMIT - ("<p></p>".len() + link_s.len() - "s.md".len() + url_1.len());
+    let link_other = r#"<p><a href="a_other.md">O</a></p>"#;
+    let pad_z = LIMIT - ("<p></p>\n".len() + link_other.len() - "a_other.md".len() + url_9.len());
     fs::write(
-        folder.path().join("p.md"),
-        format!("{link_s}<p>{}</p>", "p".repeat(pad_p)),
+        folder.path().join("z.md"),
+        format!("{link_other}<p>{}</p>", "z".repeat(pad_z)),
     )?;
 
     let skip_opts = Options::default().with_skip_oversized(true);
     let first = run(&repo, &actor, &book.entity.slug, folder.path(), &skip_opts).await?;
-    assert_eq!(
-        first.pages.created, 2,
-        "c.md and rescued p.md must both commit on run 1: {first}"
-    );
+    assert_eq!(first.pages.created, 2, "target.md and z.md must commit: {first}");
     assert_eq!(first.warnings.len(), 1, "{first}");
-    assert!(
-        matches!(&first.warnings[0], Warning::Oversized(page) if page.path == "s.md"),
-        "only s.md should remain skipped: {first}"
-    );
 
     let second = run(&repo, &actor, &book.entity.slug, folder.path(), &skip_opts).await?;
-    assert!(!second.has_changes(), "second run must be idempotent: {second}");
-    assert_eq!(second.pages.unchanged, 2);
+    assert!(
+        !second.has_changes(),
+        "second run must keep z.md intact: {second}"
+    );
+    assert_eq!(second.pages.unchanged, 2, "{second}");
+    assert_eq!(second.pages.removed, 0, "{second}");
     assert_eq!(second.warnings.len(), 1, "{second}");
     Ok(())
 }
