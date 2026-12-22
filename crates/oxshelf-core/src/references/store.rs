@@ -521,6 +521,12 @@ async fn slug(db: &mut DbConn, prefix: &TablePrefix, book: Option<u64>) -> Domai
     .await?)
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RewriteOnLimit {
+    Skip,
+    Error,
+}
+
 /// Transactional hook for the reference graph and link rewrites.
 ///
 /// ```
@@ -596,8 +602,15 @@ impl ReferenceUpdater {
         for &(_, key) in copies {
             {
                 let source = content(db, &prefix, key).await?.ok_or(DomainError::NotFound)?;
-                self.rewrite(db, &prefix, &source, &paths, source.entity.created_by)
-                    .await?;
+                self.rewrite(
+                    db,
+                    &prefix,
+                    &source,
+                    &paths,
+                    source.entity.created_by,
+                    RewriteOnLimit::Error,
+                )
+                .await?;
             }
             refresh(db, &prefix, key, &self.parser).await?;
         }
@@ -676,8 +689,15 @@ impl ReferenceUpdater {
                 if rivals.is_empty() {
                     // Outgoing keys don't change during a rename. Retain the graph
                     // while processing a move's subsequent descendant hook events.
-                    self.rewrite(db, prefix, &source, &paths, current.entity.updated_by)
-                        .await?;
+                    self.rewrite(
+                        db,
+                        prefix,
+                        &source,
+                        &paths,
+                        current.entity.updated_by,
+                        RewriteOnLimit::Skip,
+                    )
+                    .await?;
                     continue;
                 }
                 let source_permalinks: HashSet<EntityKey> = self
@@ -707,8 +727,15 @@ impl ReferenceUpdater {
                     filtered.insert(old_id.clone(), new_target.clone());
                 }
                 if !filtered.is_empty() {
-                    self.rewrite(db, prefix, &source, &filtered, current.entity.updated_by)
-                        .await?;
+                    self.rewrite(
+                        db,
+                        prefix,
+                        &source,
+                        &filtered,
+                        current.entity.updated_by,
+                        RewriteOnLimit::Skip,
+                    )
+                    .await?;
                 }
             }
         }
@@ -722,6 +749,7 @@ impl ReferenceUpdater {
         source: &Content,
         paths: &HashMap<Target, Target>,
         actor: Option<u32>,
+        on_limit: RewriteOnLimit,
     ) -> DomainResult<()> {
         let id = source.entity.key.id;
         let entities = prefix.quoted_table(db.kind(), "entities");
@@ -740,7 +768,7 @@ impl ReferenceUpdater {
                     |href| self.parser.rewrite_href(href, paths),
                     |_| None,
                 ) {
-                    Ok(Some(updated)) => match crate::doc::render_html(&updated) {
+                    Ok(Some(updated)) => match crate::doc::render_html_for_rewrite(&updated) {
                         Ok(new_html) => {
                             let new_md = crate::doc::render_markdown(&updated)?;
                             let new_text = crate::doc::render_plain_text(&updated);
@@ -749,9 +777,9 @@ impl ReferenceUpdater {
                         Err(DomainError::Html(
                             laravel_rust_purifier::PurifierError::ResourceLimit
                             | laravel_rust_purifier::PurifierError::UnstableFragment,
-                        )) => {
+                        )) if on_limit == RewriteOnLimit::Skip => {
                             // Never store rewritten HTML the reader would refuse;
-                            // slug history keeps existing links working.
+                            // slug history keeps existing links working on rename.
                             return Ok(());
                         }
                         Err(error) => return Err(error),
@@ -785,9 +813,9 @@ impl ReferenceUpdater {
                                 Err(DomainError::Html(
                                     laravel_rust_purifier::PurifierError::ResourceLimit
                                     | laravel_rust_purifier::PurifierError::UnstableFragment,
-                                )) => {
+                                )) if on_limit == RewriteOnLimit::Skip => {
                                     // Never store rewritten HTML the reader would refuse;
-                                    // slug history keeps existing links working.
+                                    // slug history keeps existing links working on rename.
                                     return Ok(());
                                 }
                                 Err(error) => return Err(error),
@@ -880,7 +908,7 @@ impl ReferenceUpdater {
                     Err(DomainError::Html(
                         laravel_rust_purifier::PurifierError::ResourceLimit
                         | laravel_rust_purifier::PurifierError::UnstableFragment,
-                    )) => {
+                    )) if on_limit == RewriteOnLimit::Skip => {
                         return Ok(());
                     }
                     Err(error) => return Err(error),

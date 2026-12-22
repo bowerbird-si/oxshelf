@@ -176,6 +176,7 @@ fn preprocess(html: &str, base: Option<&url::Url>) -> String {
             iframe.remove_from_parent();
         }
     }
+    crate::entities::restore_initial_line_feeds(&doc);
     doc.html().to_string()
 }
 

@@ -455,6 +455,7 @@ impl<'a> ExportFormatter<'a> {
                 node.set_attr("href", url.as_str());
             }
         }
+        crate::entities::restore_initial_line_feeds(&document);
         document.html().to_string()
     }
 }

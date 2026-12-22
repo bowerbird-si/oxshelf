@@ -269,9 +269,12 @@ async fn mirror_dry_run_reports_phase_one_and_phase_two_oversized_pages_together
         .await?;
     let folder = tempfile::tempdir()?;
     std::fs::write(folder.path().join("target.md"), "# Target\n\nValid page.\n")?;
+    // Give phase1.md an explicit heading/ID and raw HTML so prepare() runs the
+    // full sanitizer during phase one (hierarchy::build) rather than deferring
+    // sanitization to phase two.
     std::fs::write(
         folder.path().join("phase1.md"),
-        format!("<p>{}</p>\n", "x".repeat(1_048_576)),
+        format!("# Phase One\n\n<p id=\"p1\">{}</p>\n", "x".repeat(1_048_576)),
     )?;
     // Passes phase-one prepare (< 1,048,576 bytes), then grows past 1,048,576 bytes
     // in phase two once links to target.md expand to full wiki URLs, while also
@@ -285,6 +288,13 @@ async fn mirror_dry_run_reports_phase_one_and_phase_two_oversized_pages_together
     let phase2_html = format!("{links}<p>{}</p>", "y".repeat(fill));
     assert!(phase2_html.len() < 1_048_576);
     std::fs::write(folder.path().join("phase2.md"), &phase2_html)?;
+
+    let index = oxshelf_core::mirror::scan::scan(folder.path())?;
+    let phase1_err =
+        oxshelf_core::mirror::hierarchy::build(&index, "id").expect_err("phase1.md must fail in phase one");
+    let phase1_text = phase1_err.to_string();
+    assert!(phase1_text.contains("phase1.md"), "{phase1_text}");
+    assert!(!phase1_text.contains("phase2.md"), "{phase1_text}");
 
     let path = folder.path().to_str().ok_or("non-UTF-8 fixture path")?;
     for (mode, args) in [

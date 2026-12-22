@@ -276,7 +276,32 @@ pub(crate) fn purify_wiki(input: &str) -> DomainResult<String> {
     if !transported {
         return Ok(cleaned);
     }
-    Ok(restore_wiki_transport(&cleaned))
+    let restored = restore_wiki_transport(&cleaned);
+    // Restoring checked checkboxes expands the placeholder span, so enforce the
+    // 1 MiB bound on the final stored bytes too; otherwise the next read would fail.
+    if restored.len() > 1024 * 1024 {
+        return Err(DomainError::Html(
+            laravel_rust_purifier::PurifierError::ResourceLimit,
+        ));
+    }
+    Ok(restored)
+}
+
+pub(crate) fn legacy_transport_html(rendered: &str) -> Option<String> {
+    if !wiki_maybe_uses_transport(rendered) {
+        return None;
+    }
+    let document = dom_query::Document::fragment(rendered);
+    let has_transport = document.select("div[drawio-diagram]").exists()
+        || document.select("input[type]").nodes().iter().any(|node| {
+            node.attr("type")
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("checkbox"))
+        });
+    if !has_transport {
+        return None;
+    }
+    restore_initial_line_feeds(&document);
+    Some(document.select("html").inner_html().into())
 }
 
 fn wiki_maybe_uses_transport(input: &str) -> bool {
@@ -3192,6 +3217,36 @@ mod tests {
         assert_eq!(stored.len(), 1_048_572);
         assert!(stored == page.replace("&#45;", "-"));
         assert!(ContentOptions::default().prepare(&stored)?.1 == stored);
+        Ok(())
+    }
+
+    #[test]
+    fn checked_checkbox_expansion_cannot_store_over_one_mib() -> DomainResult<()> {
+        // Restoring `<span data-oxshelf-checkbox="checked"></span>` (44 bytes) into
+        // `<input type="checkbox" checked="checked" disabled="disabled">` (60 bytes)
+        // adds 16 bytes; write must enforce the 1 MiB limit on the restored output.
+        let checkbox = "<input type=\"checkbox\" checked=\"checked\" disabled=\"disabled\">";
+        let at_limit = format!(
+            "{checkbox}<p>{}</p>",
+            "a".repeat(PURIFIER_BYTES - checkbox.len() - 7)
+        );
+        assert_eq!(at_limit.len(), PURIFIER_BYTES);
+        let (_, stored) = ContentOptions::default().prepare(&at_limit)?;
+        assert!(stored == at_limit);
+        assert!(ContentOptions::default().prepare(&stored)?.1 == stored);
+
+        let short_input = "<input type=\"checkbox\" checked>";
+        let over_restored = format!(
+            "{short_input}<p>{}</p>",
+            "a".repeat(PURIFIER_BYTES - checkbox.len() - 6)
+        );
+        assert!(over_restored.len() < PURIFIER_BYTES);
+        assert!(matches!(
+            ContentOptions::default().prepare(&over_restored),
+            Err(DomainError::Html(
+                laravel_rust_purifier::PurifierError::ResourceLimit
+            ))
+        ));
         Ok(())
     }
 

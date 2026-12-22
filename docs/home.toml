@@ -34,7 +34,7 @@ title = "Boot a local SQLite wiki"
 text = "Install the single binary from crates.io, set local SQLite environment variables (or configure PostgreSQL / MySQL / MariaDB), initialize the schema, create an administrator, and start the HTTP server."
 lang = "sh"
 code = """
-cargo install --locked oxshelf@0.3
+cargo install --locked oxshelf@0.4
 export APP_ENV=local APP_URL=http://127.0.0.1:8080 DB_CONNECTION=sqlite DB_DATABASE=./oxshelf.sqlite
 oxshelf migrate
 oxshelf bookstack:create-admin

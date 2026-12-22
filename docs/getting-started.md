@@ -16,7 +16,7 @@ Install OxShelf, configure a SQLite, PostgreSQL, MySQL 8.0+, or MariaDB 10.6+ da
 Install the single binary from crates.io:
 
 ```sh
-cargo install --locked oxshelf@0.3
+cargo install --locked oxshelf@0.4
 ```
 
 Or use one of the prebuilt distribution channels:

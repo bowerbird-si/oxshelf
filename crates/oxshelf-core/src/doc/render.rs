@@ -38,6 +38,34 @@ pub(crate) fn render_html_for_comparison(doc: &Doc) -> DomainResult<String> {
     render_html_with(doc, crate::entities::ContentOptions::sanitize_for_read)
 }
 
+pub(crate) fn rendered_html_matches_stored(doc: &Doc, stored_html: &str) -> bool {
+    let Ok(rendered) = render_html_for_comparison(doc) else {
+        return false;
+    };
+    if rendered == stored_html {
+        return true;
+    }
+    // Pre-0.4.1 transport pages (checkboxes / drawio diagrams) stored bare void
+    // tags (<br>, <img ...>) from dom_query while current rendering keeps the
+    // purifier's XHTML-style void tags (<br />, <img ... />). Compare against
+    // the exact legacy serialization of the canonical doc so external edits
+    // never falsely match.
+    crate::entities::legacy_transport_html(&rendered).as_deref() == Some(stored_html)
+}
+
+pub(crate) fn render_html_for_rewrite(doc: &Doc) -> DomainResult<String> {
+    let mut out = Output::default();
+    html(&mut out, &doc.root, false, false, SplitTrailing::default())
+        .map_err(|_| DomainError::Html(laravel_rust_purifier::PurifierError::ResourceLimit))?;
+    let result = crate::entities::purify_wiki(&out.0)?;
+    if result.len() > MAX_HTML {
+        return Err(DomainError::Html(
+            laravel_rust_purifier::PurifierError::ResourceLimit,
+        ));
+    }
+    Ok(result)
+}
+
 fn render_html_with(doc: &Doc, purify: fn(&str) -> DomainResult<String>) -> DomainResult<String> {
     let mut out = Output::default();
     html(&mut out, &doc.root, false, false, SplitTrailing::default())

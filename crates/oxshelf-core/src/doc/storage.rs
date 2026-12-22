@@ -1354,7 +1354,7 @@ impl Repository {
         Ok(row
             .and_then(|(version, json)| read_doc(version, &json))
             .filter(|doc| {
-                doc::render_html_for_comparison(doc).is_ok_and(|html| html == old.html)
+                doc::rendered_html_matches_stored(doc, &old.html)
                     && doc::render_markdown(doc).is_ok_and(|md| md == old.markdown)
             }))
     }
@@ -1766,8 +1766,7 @@ impl Repository {
                 }
                 continue;
             };
-            let matches_projection = doc::render_html_for_comparison(&doc)
-                .is_ok_and(|rendered| rendered == html)
+            let matches_projection = doc::rendered_html_matches_stored(&doc, &html)
                 && doc::render_markdown(&doc).is_ok_and(|rendered| rendered == markdown);
             if matches_projection {
                 match doc::rewrite_doc_urls(&doc, replace, replace) {

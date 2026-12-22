@@ -191,6 +191,7 @@ fn apply(html: &str, replacements: Vec<Replacement>, inline: bool) -> String {
             "img-src data:; font-src data:; base-uri 'none'; form-action 'none'\">",
         ));
     }
+    crate::entities::restore_initial_line_feeds(&doc);
     doc.html().to_string()
 }
 
@@ -325,6 +326,7 @@ fn strip_active(html: &str, inline: bool) -> String {
             }
         }
     }
+    crate::entities::restore_initial_line_feeds(&doc);
     doc.html().to_string()
 }
 

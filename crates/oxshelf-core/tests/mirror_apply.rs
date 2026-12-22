@@ -332,6 +332,313 @@ async fn reference_rewrite_skips_page_that_would_exceed_sanitizer_limit() -> Res
     let small_after = repo.page(small.entity.key.id).await?.ok_or("missing small")?;
     assert_eq!(small_after.html, link.replace(&href, &new_href));
     assert_eq!(small_after.revision_count, 2);
+
+    // Copying a book whose remapped internal links would push a copied page past
+    // the sanitizer limit must fail cleanly instead of keeping links to originals.
+    let copy_link = format!(r#"<p><a href="{new_href}">Target</a></p>"#);
+    let copy_first = "x".repeat(LIMIT / 2 - copy_link.len() - 64);
+    let copy_last = "y".repeat(LIMIT - 4 - copy_link.len() - copy_first.len() - 14);
+    let copy_html = format!("{copy_link}<p>{copy_first}</p><p>{copy_last}</p>");
+    let _copy_source = repo
+        .create_page(
+            &actor,
+            book.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("Copy Source"),
+                editor: Some("wysiwyg"),
+                html: Some(&copy_html),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let books_before = repo.list_visible_entities(&actor, EntityType::Book).await?.len();
+    let copy_err = repo
+        .copy_entity(
+            &actor,
+            book.entity.key,
+            &CopyInput {
+                name: "Notes copied with a much longer destination book slug",
+                book_id: None,
+                chapter_id: None,
+            },
+            &ReferenceUpdater::default(),
+        )
+        .await
+        .expect_err("copy must fail when link remapping exceeds sanitizer limits");
+    assert!(
+        matches!(
+            copy_err,
+            DomainError::Html(laravel_rust_purifier::PurifierError::ResourceLimit)
+        ),
+        "{copy_err:?}"
+    );
+    assert_eq!(
+        repo.list_visible_entities(&actor, EntityType::Book).await?.len(),
+        books_before,
+        "failed copy must roll back cleanly"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn canonical_doc_referrer_near_limit_is_skipped_on_rename() -> Result {
+    use oxshelf_core::{
+        doc::{PageDocPublishInput, from_html, render_html},
+        entities::SlugHistory,
+    };
+
+    const LIMIT: usize = 1_048_576;
+    let ns = multi_engine::Namespace::create(DbKind::Sqlite).await?;
+    let pool = DbPool::connect(ns.kind, ns.url.as_str(), 2).await?;
+    let prefix = ns.prefix("canon_ref_lim_")?;
+    schema::migrate_db(&pool, &prefix).await?;
+    let repo = Repository::new(pool, prefix).with_domain_hook(ReferenceUpdater::default());
+    let actor = repo.user_context(1).await?;
+    let book = repo
+        .create_book(
+            &actor,
+            &ContainerInput {
+                name: "Docs",
+                ..Default::default()
+            },
+        )
+        .await?;
+    let target = repo
+        .create_page(
+            &actor,
+            book.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("A"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let href = format!("/books/{}/page/a", book.entity.slug);
+    let link = format!(r#"<p><a href="{href}">A</a></p>"#);
+    // Keep each text node under the 128 KiB block-doc limit while landing
+    // 4 bytes shy of the 1 MiB purifier limit after rendering.
+    let chunk = format!("<p>{}</p>", "x".repeat(100_000));
+    let mut raw_html = String::with_capacity(LIMIT);
+    raw_html.push_str(&link);
+    while raw_html.len() + chunk.len() + 16 < LIMIT - 4 {
+        raw_html.push_str(&chunk);
+    }
+    let rem = (LIMIT - 4) - raw_html.len() - "<p></p>".len();
+    raw_html.push_str("<p>");
+    raw_html.push_str(&"y".repeat(rem));
+    raw_html.push_str("</p>");
+    let converted = from_html(&raw_html);
+    assert!(converted.lossless, "{:?}", converted.warnings);
+    assert_eq!(render_html(&converted.doc)?.len(), LIMIT - 4);
+
+    let draft = repo
+        .create_page(
+            &actor,
+            book.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("Canonical Referrer"),
+                editor: Some("wysiwyg"),
+                html: Some("<p>Seed</p>"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let published = repo
+        .publish_page_doc(
+            &actor,
+            draft.entity.key.id,
+            &PageDocPublishInput::new(converted.doc.as_json().clone(), draft.revision_count, 0),
+        )
+        .await?;
+    assert_eq!(published.page.html.len(), LIMIT - 4);
+
+    let renamed = repo
+        .update_page(
+            &actor,
+            target.entity.key.id,
+            &PageInput {
+                name: Some("A much longer canonical target title"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(renamed.entity.slug, "a-much-longer-canonical-target-title");
+    let after = repo.page(draft.entity.key.id).await?.ok_or("missing referrer")?;
+    assert_eq!(after.revision_count, published.page.revision_count);
+    assert!(after.html == published.page.html);
+    assert_eq!(
+        SlugHistory::new(&repo)
+            .lookup_entity_id_using_slugs(&actor, EntityType::Page, "a", Some(&book.entity.slug))
+            .await?,
+        Some(target.entity.key.id)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_transport_canonical_revisions_restore_and_migrate_urls() -> Result {
+    use oxshelf_core::{
+        db::{query, query_scalar},
+        doc::{PageDocPublishInput, from_html},
+    };
+    use sqlx::AssertSqlSafe;
+
+    let ns = multi_engine::Namespace::create(DbKind::Sqlite).await?;
+    let pool = DbPool::connect(ns.kind, ns.url.as_str(), 2).await?;
+    let prefix = ns.prefix("legacy_rev_")?;
+    schema::migrate_db(&pool, &prefix).await?;
+    let repo = Repository::new(pool.clone(), prefix.clone());
+    let actor = repo.user_context(1).await?;
+    let book = repo
+        .create_book(
+            &actor,
+            &ContainerInput {
+                name: "Guide",
+                ..Default::default()
+            },
+        )
+        .await?;
+    let page = repo
+        .create_page(
+            &actor,
+            book.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("Checklist"),
+                editor: Some("wysiwyg"),
+                html: Some("<p>Init</p>"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let doc_html = concat!(
+        "<ul class=\"task-list\"><li class=\"task-list-item\">",
+        "<input type=\"checkbox\" disabled=\"disabled\">Task",
+        "</li></ul>",
+        "<p>Line 1<br>Line 2 <a href=\"https://old.example.test/page\">Link</a></p>"
+    );
+    let converted = from_html(doc_html);
+    assert!(converted.lossless, "{:?}", converted.warnings);
+    let first_pub = repo
+        .publish_page_doc(
+            &actor,
+            page.entity.key.id,
+            &PageDocPublishInput::new(converted.doc.as_json().clone(), page.revision_count, 0),
+        )
+        .await?;
+    assert!(first_pub.page.html.contains("<br />"), "{}", first_pub.page.html);
+    // Publish a second revision so the first revision can be restored.
+    let second_doc = from_html("<p>Later revision</p>").doc;
+    let _second_pub = repo
+        .publish_page_doc(
+            &actor,
+            page.entity.key.id,
+            &PageDocPublishInput::new(second_doc.as_json().clone(), first_pub.page.revision_count, 0),
+        )
+        .await?;
+
+    // Rewrite the stored first revision's HTML to pre-0.4.1 bare-void transport spelling (<br>).
+    let rev_table = prefix.quoted_table(DbKind::Sqlite, "page_revisions");
+    let rev_docs_table = prefix.quoted_table(DbKind::Sqlite, "oxshelf_revision_docs");
+    let first_rev_id: u32 = query_scalar(AssertSqlSafe(format!(
+        "SELECT id FROM {rev_table} WHERE page_id=? AND revision_number=?"
+    )))
+    .bind(page.entity.key.id)
+    .bind(first_pub.page.revision_count)
+    .fetch_one(&pool)
+    .await?;
+    let legacy_html = first_pub.page.html.replace("<br />", "<br>");
+    assert_ne!(legacy_html, first_pub.page.html);
+    query(AssertSqlSafe(format!("UPDATE {rev_table} SET html=? WHERE id=?")))
+        .bind(&legacy_html)
+        .bind(first_rev_id)
+        .execute(&pool)
+        .await?;
+
+    // URL migration must still recognize and losslessly rewrite the pre-0.4.1 canonical revision.
+    let mut tx = repo.begin_domain_transaction().await?;
+    let (_, revisions_updated) = repo
+        .rewrite_canonical_docs_urls_on(tx.conn(), "https://old.example.test", "https://new.example.test")
+        .await?;
+    tx.commit().await?;
+    assert_eq!(revisions_updated, 1);
+
+    // Put legacy bare-void spelling back on the migrated revision and restore it:
+    // the canonical sidecar doc must survive restore cleanly.
+    let migrated_html: String =
+        query_scalar(AssertSqlSafe(format!("SELECT html FROM {rev_table} WHERE id=?")))
+            .bind(first_rev_id)
+            .fetch_one(&pool)
+            .await?;
+    assert!(migrated_html.contains("https://new.example.test/page"));
+    query(AssertSqlSafe(format!("UPDATE {rev_table} SET html=? WHERE id=?")))
+        .bind(migrated_html.replace("<br />", "<br>"))
+        .bind(first_rev_id)
+        .execute(&pool)
+        .await?;
+
+    let restored = repo
+        .restore_revision(&actor, page.entity.key.id, first_rev_id)
+        .await?;
+    assert!(restored.html.contains("https://new.example.test/page"));
+    let restored_rev_doc: Option<String> = query_scalar(AssertSqlSafe(format!(
+        "SELECT doc FROM {rev_docs_table} WHERE revision_id=(SELECT MAX(id) FROM {rev_table} WHERE page_id=?)"
+    )))
+    .bind(page.entity.key.id)
+    .fetch_one(&pool)
+    .await?;
+    assert!(
+        restored_rev_doc.is_some(),
+        "restoring a pre-0.4.1 canonical transport revision must keep its canonical doc"
+    );
+
+    // Tampering with stored revision HTML (e.g. injecting raw markup) must NOT match.
+    query(AssertSqlSafe(format!("UPDATE {rev_table} SET html=? WHERE id=?")))
+        .bind(format!("{migrated_html}<script>x()</script>"))
+        .bind(first_rev_id)
+        .execute(&pool)
+        .await?;
+    let tampered_restore = repo
+        .restore_revision(&actor, page.entity.key.id, first_rev_id)
+        .await?;
+    let tampered_rev_doc: Option<String> = query_scalar(AssertSqlSafe(format!(
+        "SELECT doc FROM {rev_docs_table} WHERE revision_id=(SELECT MAX(id) FROM {rev_table} WHERE page_id=?)"
+    )))
+    .bind(tampered_restore.entity.key.id)
+    .fetch_optional(&pool)
+    .await?
+    .flatten();
+    assert!(
+        tampered_rev_doc.is_none(),
+        "tampered revision HTML must not falsely match canonical doc"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn html_export_preserves_pre_leading_blank_lines() -> Result {
+    use oxshelf_core::exports::ExportFormatter;
+
+    let ns = multi_engine::Namespace::create(DbKind::Sqlite).await?;
+    let pool = DbPool::connect(ns.kind, ns.url.as_str(), 2).await?;
+    let prefix = ns.prefix("export_pre_")?;
+    schema::migrate_db(&pool, &prefix).await?;
+    let repo = Repository::new(pool, prefix);
+    let actor = repo.user_context(1).await?;
+    let temp = tempfile::tempdir()?;
+    let config = OxShelfConfig::from_pairs([("APP_URL", "https://wiki.example.test")])?;
+    let storage = MediaStorage::new(&config, temp.path())?;
+    let formatter = ExportFormatter::new(&repo, &actor, &storage, &config);
+    let exported = formatter
+        .contain_html("<html><body><pre>\n\nNotes</pre></body></html>")
+        .await;
+    assert!(
+        exported.contains("<pre>\n\nNotes</pre>"),
+        "HTML export dropped leading <pre> blank line: {exported}"
+    );
     Ok(())
 }
 
