@@ -118,7 +118,16 @@ pub(super) fn parse(input: &str, scripting_enabled: bool) -> (Document, bool) {
     (document, unrepaired)
 }
 
-pub(crate) fn restore_initial_line_feeds(document: &Document) {
+/// Restores the initial line feed that HTML parsing strips after `<pre>`,
+/// `<listing>`, or `<textarea>` start tags when the parsed text still begins
+/// with a line feed, so re-serializing the DOM does not drop blank lines.
+///
+/// ```
+/// let doc = dom_query::Document::fragment("<pre>\n\nNotes</pre>");
+/// oxshelf_core::entities::restore_initial_line_feeds(&doc);
+/// assert_eq!(doc.html_root().inner_html().as_ref(), "<pre>\n\nNotes</pre>");
+/// ```
+pub fn restore_initial_line_feeds(document: &Document) {
     // HTML parsing consumes one initial line feed in these elements. Put it
     // back before serialization if the parsed text still starts with one.
     for node in document.select("pre, listing, textarea").nodes() {

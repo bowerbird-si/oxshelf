@@ -2782,6 +2782,7 @@ pub fn filter_revision_diff(config: &crate::config::OxShelfConfig, html: &str) -
             }
         }
     }
+    crate::entities::restore_initial_line_feeds(&document);
     let html = document.select("html").inner_html().to_string();
     if flags.contains('a') {
         ContentOptions::sanitize_for_read(&html)

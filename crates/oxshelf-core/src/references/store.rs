@@ -740,12 +740,22 @@ impl ReferenceUpdater {
                     |href| self.parser.rewrite_href(href, paths),
                     |_| None,
                 ) {
-                    Ok(Some(updated)) => {
-                        let new_html = crate::doc::render_html(&updated)?;
-                        let new_md = crate::doc::render_markdown(&updated)?;
-                        let new_text = crate::doc::render_plain_text(&updated);
-                        Some((updated, new_html, new_md, new_text))
-                    }
+                    Ok(Some(updated)) => match crate::doc::render_html(&updated) {
+                        Ok(new_html) => {
+                            let new_md = crate::doc::render_markdown(&updated)?;
+                            let new_text = crate::doc::render_plain_text(&updated);
+                            Some((updated, new_html, new_md, new_text))
+                        }
+                        Err(DomainError::Html(
+                            laravel_rust_purifier::PurifierError::ResourceLimit
+                            | laravel_rust_purifier::PurifierError::UnstableFragment,
+                        )) => {
+                            // Never store rewritten HTML the reader would refuse;
+                            // slug history keeps existing links working.
+                            return Ok(());
+                        }
+                        Err(error) => return Err(error),
+                    },
                     Ok(None) => None,
                     Err(_) => {
                         return Err(DomainError::Invalid(
@@ -768,9 +778,32 @@ impl ReferenceUpdater {
                     if html.is_none() && markdown.is_none() {
                         return Ok(());
                     }
+                    let html_owned = if let Some(rewritten) = html {
+                        if self.content.filtering {
+                            match ContentOptions::sanitize_for_read(&rewritten) {
+                                Ok(sanitized) => sanitized,
+                                Err(DomainError::Html(
+                                    laravel_rust_purifier::PurifierError::ResourceLimit
+                                    | laravel_rust_purifier::PurifierError::UnstableFragment,
+                                )) => {
+                                    // Never store rewritten HTML the reader would refuse;
+                                    // slug history keeps existing links working.
+                                    return Ok(());
+                                }
+                                Err(error) => return Err(error),
+                            }
+                        } else {
+                            rewritten
+                        }
+                    } else {
+                        source.html.clone()
+                    };
+                    if html_owned == source.html && markdown.is_none() {
+                        return Ok(());
+                    }
                     (
                         None,
-                        html.unwrap_or_else(|| source.html.clone()),
+                        html_owned,
                         markdown.unwrap_or_else(|| source.markdown.clone()),
                         source.text.clone(),
                     )
@@ -838,9 +871,26 @@ impl ReferenceUpdater {
             crate::search::EmbeddingIndex::schedule_refresh_on_prefix(db, prefix, id, embeddings_enabled)
                 .await?;
         } else {
-            let Some(html) = self.parser.rewrite_html(&source.html, paths) else {
+            let Some(rewritten) = self.parser.rewrite_html(&source.html, paths) else {
                 return Ok(());
             };
+            let html = if self.content.filtering {
+                match ContentOptions::sanitize_for_read(&rewritten) {
+                    Ok(sanitized) => sanitized,
+                    Err(DomainError::Html(
+                        laravel_rust_purifier::PurifierError::ResourceLimit
+                        | laravel_rust_purifier::PurifierError::UnstableFragment,
+                    )) => {
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                }
+            } else {
+                rewritten
+            };
+            if html == source.html {
+                return Ok(());
+            }
             let containers = prefix.quoted_table(db.kind(), "entity_container_data");
             crate::db::query(AssertSqlSafe(format!(
                 "UPDATE {containers} SET description_html=? WHERE entity_id=? AND entity_type=?"

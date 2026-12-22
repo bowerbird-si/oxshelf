@@ -340,10 +340,7 @@ How it works:
   refusal.
 - Runs take the same lock as other writes. Schedule the first run of a large folder when few people are
   editing: it holds the lock until it finishes, and other writes wait for it. A run that cannot get the lock
-  in time exits 1 (see [The report](#the-report)). On PostgreSQL and MariaDB, the `bookstack:clear-activity`,
-  `bookstack:clear-views` and `bookstack:clear-revisions` commands do not take this lock
-  ([#59](https://github.com/bowerbird-si/oxshelf/issues/59)): don't run them while a mirror run is in
-  progress.
+  in time exits 1 (see [The report](#the-report)).
 
 ## Limits
 
@@ -376,21 +373,17 @@ mirror and, when content filtering is on (the default), in the editor and the AP
 the sanitizer measures the HTML after an internal rewrite in which a non-breaking space takes six bytes
 (`&nbsp;`) instead of two; if that alone takes the page over 1 MiB, the message reports another limit. Large
 tables reach the node limit long before 1 MiB: every row, cell and run of text is a node. One refused page
-stops the whole run, so run `--dry-run` first: it lists the pages over the limits, each with its size. A page
-that goes over only once its links are rewritten is listed after the others are fixed
-([#63](https://github.com/bowerbird-si/oxshelf/issues/63)), so repeat the dry run until it exits 0. Larger
-pages are tracked in [#58](https://github.com/bowerbird-si/oxshelf/issues/58).
+stops the whole run, so run `--dry-run` first: it lists every page over the limits in one pass, including
+pages that cross the limit only after link rewriting. Larger pages are tracked in
+[#58](https://github.com/bowerbird-si/oxshelf/issues/58).
 
-A page that is already stored can still be over the limits, for example after renaming another page rewrote
-the links in it. As in 0.3, the reader cannot show such a page and shows an error instead. The REST API
-returns it through 0.3's fallback, which sanitizes it in parts: formatting can be lost after a split, and a
-part that still cannot be sanitized comes back as escaped text
-([#61](https://github.com/bowerbird-si/oxshelf/issues/61)).
+When renaming a page, chapter or book would rewrite links in another page past the sanitizer limits, that
+referring page is left untouched so it stays readable on every surface, while slug history keeps its old
+link working. Legacy imports already stored over the limits still read through the REST fallback (which
+sanitizes them in parts), while web views and HTML or plain-text exports return an error.
 
-In raw HTML, a `<pre>` block that starts with a blank line is stored with it, but the reader can show the
-block without that line: HTML drops a line break that comes straight after `<pre>`, and the reader does not
-yet write it back ([#60](https://github.com/bowerbird-si/oxshelf/issues/60)). Fenced code blocks are not
-affected.
+In raw HTML, a `<pre>` block that starts with a blank line keeps that blank line through storage, page
+includes, the web reader, and the REST API. Fenced code blocks are unaffected as well.
 
 Markdown passes raw HTML through, so a placeholder such as `<name>` written outside backticks reaches the
 page as an unknown HTML tag. The sanitizer removes the tag, and the page shows the sentence without the

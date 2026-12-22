@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 
 mod wiki_fragment;
 
-pub(crate) use wiki_fragment::restore_initial_line_feeds;
+pub use wiki_fragment::restore_initial_line_feeds;
 
 /// Generates scoped URL slugs.
 pub struct SlugGenerator<'a>(pub(crate) &'a Repository);
@@ -217,7 +217,8 @@ pub(crate) fn parse_wiki_source(input: &str) -> (dom_query::Document, bool) {
 }
 
 pub(crate) fn approximate_wiki_nodes(input: &str) -> usize {
-    let (document, _) = wiki_fragment::parse(input, !wiki_uses_transport(input));
+    let uses_transport = rewrite_wiki_transport(input).is_some();
+    let (document, _) = wiki_fragment::parse(input, !uses_transport);
     // The arena includes the document, fragment context and synthetic root.
     document.tree.len()
 }
@@ -261,26 +262,53 @@ pub(crate) fn retained_wiki_ids(html: &str) -> impl Iterator<Item = &str> {
 
 // The published purifier deliberately drops form controls and only accepts custom
 // attributes in inert namespaces. Transport just the two BookStack data fields
-// through the sanitizer. Restore fixed disabled controls and serialized DOM
-// attributes, never raw user markup.
+// through the sanitizer, then restore only those tags on the purifier's output so
+// void elements and all other markup keep the purifier's exact serialization.
 pub(crate) fn purify_wiki(input: &str) -> DomainResult<String> {
     // Match the purifier's input bound before parsing the transport DOM.
     if input.len() > 1024 * 1024 {
         return Ok(wiki_purifier()?.clean(input, None)?);
     }
-    if !wiki_uses_transport(input) {
+    let Some((rewritten, transported)) = rewrite_wiki_transport(input) else {
         return Ok(wiki_purifier()?.clean(input, None)?);
+    };
+    let cleaned = wiki_purifier()?.clean(&rewritten, None)?;
+    if !transported {
+        return Ok(cleaned);
     }
-    use dom_query::Document;
-    let document = Document::fragment(input);
-    restore_initial_line_feeds(&document);
-    document
-        .select("[data-oxshelf-checkbox], [data-oxshelf-diagram]")
-        .remove_attrs(&["data-oxshelf-checkbox", "data-oxshelf-diagram"]);
+    Ok(restore_wiki_transport(&cleaned))
+}
+
+fn wiki_maybe_uses_transport(input: &str) -> bool {
+    let lowercase = input.to_ascii_lowercase();
+    [
+        "<input",
+        "drawio-diagram",
+        "data-oxshelf-checkbox",
+        "data-oxshelf-diagram",
+    ]
+    .iter()
+    .any(|needle| lowercase.contains(needle))
+}
+
+fn rewrite_wiki_transport(input: &str) -> Option<(String, bool)> {
+    if !wiki_maybe_uses_transport(input) {
+        return None;
+    }
+    let document = dom_query::Document::fragment(input);
+    let mut mutated = false;
+    let mut transported = false;
+    let spoofed = document.select("[data-oxshelf-checkbox], [data-oxshelf-diagram]");
+    if spoofed.exists() {
+        spoofed.remove_attrs(&["data-oxshelf-checkbox", "data-oxshelf-diagram"]);
+        mutated = true;
+    }
     for node in document.select("div[drawio-diagram]").nodes() {
         if let Some(value) = node.attr("drawio-diagram") {
             node.set_attr("data-oxshelf-diagram", &value);
             node.remove_attr("drawio-diagram");
+            mutated = true;
+            transported = true;
         }
     }
     for node in document.select("input[type]").nodes() {
@@ -293,37 +321,71 @@ pub(crate) fn purify_wiki(input: &str) -> DomainResult<String> {
             } else {
                 "<span data-oxshelf-checkbox=\"unchecked\"></span>"
             });
+            mutated = true;
+            transported = true;
         }
     }
-    let cleaned = wiki_purifier()?.clean(&document.select("html").inner_html(), None)?;
-    let document = Document::fragment(cleaned.as_str());
+    if !mutated {
+        return None;
+    }
     restore_initial_line_feeds(&document);
-    for node in document.select("div[data-oxshelf-diagram]").nodes() {
-        if let Some(value) = node.attr("data-oxshelf-diagram") {
-            node.set_attr("drawio-diagram", &value);
-            node.remove_attr("data-oxshelf-diagram");
-        }
-    }
-    for node in document.select("span[data-oxshelf-checkbox]").nodes() {
-        node.replace_with_html(
-            if node
-                .attr("data-oxshelf-checkbox")
-                .is_some_and(|v| v.as_ref() == "checked")
-            {
-                "<input type=\"checkbox\" checked=\"checked\" disabled=\"disabled\">"
-            } else {
-                "<input type=\"checkbox\" disabled=\"disabled\">"
-            },
-        );
-    }
-    Ok(document.select("html").inner_html().into())
+    Some((document.select("html").inner_html().into(), transported))
 }
 
-fn wiki_uses_transport(input: &str) -> bool {
-    let lowercase = input.to_ascii_lowercase();
-    ["<input", "drawio-diagram", "data-oxshelf-"]
-        .iter()
-        .any(|needle| lowercase.contains(needle))
+fn restore_wiki_transport(cleaned: &str) -> String {
+    if !cleaned.contains("data-oxshelf-diagram=") && !cleaned.contains("data-oxshelf-checkbox=") {
+        return cleaned.to_owned();
+    }
+    let mut output = String::with_capacity(cleaned.len());
+    let mut rest = cleaned;
+    while let Some(open) = rest.find('<') {
+        output.push_str(&rest[..open]);
+        rest = &rest[open..];
+        let Some(tag) = wiki_start_tag(rest) else {
+            output.push_str(rest);
+            return output;
+        };
+        rest = &rest[tag.len()..];
+        if tag == "<span data-oxshelf-checkbox=\"checked\">"
+            && let Some(after) = rest.strip_prefix("</span>")
+        {
+            output.push_str("<input type=\"checkbox\" checked=\"checked\" disabled=\"disabled\">");
+            rest = after;
+        } else if tag == "<span data-oxshelf-checkbox=\"unchecked\">"
+            && let Some(after) = rest.strip_prefix("</span>")
+        {
+            output.push_str("<input type=\"checkbox\" disabled=\"disabled\">");
+            rest = after;
+        } else if tag.starts_with("<div ") && tag.contains(" data-oxshelf-diagram=\"") {
+            rewrite_tag_attr_name(tag, "data-oxshelf-diagram", "drawio-diagram", &mut output);
+        } else {
+            output.push_str(tag);
+        }
+    }
+    output.push_str(rest);
+    output
+}
+
+fn rewrite_tag_attr_name(tag: &str, from: &str, to: &str, output: &mut String) {
+    let needle = format!(" {from}=\"");
+    let mut rest = tag;
+    let mut quoted = false;
+    while !rest.is_empty() {
+        if !quoted && let Some(after) = rest.strip_prefix(&needle) {
+            output.push(' ');
+            output.push_str(to);
+            output.push_str("=\"");
+            rest = after;
+            quoted = true;
+            continue;
+        }
+        let ch = rest.chars().next().unwrap_or_default();
+        if ch == '"' {
+            quoted = !quoted;
+        }
+        output.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
 }
 
 fn wiki_purifier() -> Result<&'static laravel_rust_purifier::Purifier, laravel_rust_purifier::PurifierError> {
@@ -3067,45 +3129,69 @@ mod tests {
     }
 
     #[test]
-    fn single_call_keeps_its_input_transport_serialization() -> DomainResult<()> {
-        let (_, stored) = ContentOptions::default().prepare("<p data-oxshelf-note='draft'>A<br>B</p>")?;
-        assert_eq!(stored, "<p>A<br>B</p>");
-        let read = ContentOptions::default().prepare(&stored)?.1;
-        assert_eq!(read, "<p>A<br />B</p>");
-        assert_eq!(
-            dom_query::Document::fragment(stored.as_str()).html_root().text(),
-            dom_query::Document::fragment(read.as_str()).html_root().text()
-        );
+    fn single_call_keeps_stable_serialization_when_transport_markers_change() -> DomainResult<()> {
+        // Marker removed on write: write and read produce identical bytes.
+        for input in [
+            "<p data-oxshelf-note='draft'>A<br>B</p>",
+            "<div data-oxshelf-diagram='spoof'>A<br>B</div>",
+            "<noscript><input type='checkbox'></noscript><p>A<br>B</p>",
+            "<p><input type='text'>A<br>B</p>",
+        ] {
+            let (_, stored) = ContentOptions::default().prepare(input)?;
+            let read = ContentOptions::default().prepare(&stored)?.1;
+            assert_eq!(read, stored, "mismatch for {input:?}");
+            assert!(
+                stored.contains("<br />"),
+                "expected purifier spelling in {stored:?}"
+            );
+        }
 
-        for marker in ["data&#45;oxshelf-note", "drawio&#45;diagram"] {
+        // Marker created by entity decoding in text: write and read produce identical bytes.
+        for marker in [
+            "data&#45;oxshelf-note",
+            "data&#45;oxshelf&#45;diagram",
+            "data&#45;oxshelf&#45;checkbox",
+            "drawio&#45;diagram",
+        ] {
             let input = format!("<p>{marker}<br>Notes</p>");
             let (_, stored) = ContentOptions::default().prepare(&input)?;
             assert_eq!(
                 stored,
                 format!("<p>{}<br />Notes</p>", marker.replace("&#45;", "-"))
             );
-            assert_eq!(
-                ContentOptions::default().prepare(&stored)?.1,
-                stored.replace("<br />", "<br>")
+            assert_eq!(ContentOptions::default().prepare(&stored)?.1, stored);
+        }
+
+        // Real checkbox and diagram markers keep identical bytes on write and read,
+        // and preserve attribute values containing transport-like text.
+        for input in [
+            "<p><input type='checkbox' checked>A<br>B</p>",
+            "<div title=' data-oxshelf-diagram=\"evil\"' drawio-diagram='42'><p>A<br>B</p></div>",
+        ] {
+            let (_, stored) = ContentOptions::default().prepare(input)?;
+            let read = ContentOptions::default().prepare(&stored)?.1;
+            assert_eq!(read, stored, "mismatch for {input:?}");
+            assert!(
+                stored.contains("<br />"),
+                "expected purifier spelling in {stored:?}"
             );
         }
+
+        // Pages without markers keep their exact bytes.
+        let (_, plain) = ContentOptions::default().prepare("<p>A<br>B</p>")?;
+        assert_eq!(plain, "<p>A<br />B</p>");
         Ok(())
     }
 
     #[test]
-    fn reader_rejects_transport_that_exceeds_the_byte_limit() -> DomainResult<()> {
+    fn entity_decoded_text_marker_at_one_mib_stays_readable() -> DomainResult<()> {
         let head = "<pre>data&#45;oxshelf-note\u{a0}\u{a0}\u{a0}";
         let page = format!("{head}{}</pre>", "a".repeat(PURIFIER_BYTES - head.len() - 6));
         assert_eq!(page.len(), PURIFIER_BYTES);
         let (_, stored) = ContentOptions::default().prepare(&page)?;
         assert_eq!(stored.len(), 1_048_572);
         assert!(stored == page.replace("&#45;", "-"));
-        assert!(matches!(
-            ContentOptions::default().prepare(&stored),
-            Err(DomainError::Html(
-                laravel_rust_purifier::PurifierError::ResourceLimit
-            ))
-        ));
+        assert!(ContentOptions::default().prepare(&stored)?.1 == stored);
         Ok(())
     }
 

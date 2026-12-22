@@ -165,17 +165,17 @@ The folder becomes one book, so every relative link between its files can resolv
   lists, strikethrough, raw HTML), then transformed (sections 7 and 8), then sanitized by the wiki HTML
   purifier. The purifier always runs for mirrored pages, whatever the content filtering setting. The mirror
   then saves the page through the ordinary save path, which sanitizes it again when content filtering is on
-  (the default). Each pass sanitizes the whole page; when one removes the last transport marker, the next runs
-  in the other mode and can spell void elements differently (package issue #57).
+  (the default). Both passes keep the purifier's exact void-element serialization (`<br />`, `<hr />`,
+  `<img … />`) even when transport markers appear or disappear, so writes and reads agree byte for byte.
 - The purifier sanitizes a page in one call and limits that call: 1 MiB, 8,192 nodes, and further limits on
   tokens, attributes, nesting depth and output size. A page over any of them is refused, as in 0.3, on every
   write path that sanitizes: the mirror always, other writes when content filtering is on (the default; with
   filtering off, OxShelf stores HTML as given, as 0.3 does). For a mirrored page that is a run error naming
   the file, its size in bytes, its approximate node count and the two limits; the node count is approximate
   because the purifier keeps its own count private and the mirror parses the page itself. The planner gathers
-  the errors of every file in a phase before it stops, so one `--dry-run` lists every page that is over the
-  limits as rendered; a page that goes over only when its links are rewritten, a later phase, is listed once
-  the earlier errors are fixed ([#63](https://github.com/bowerbird-si/oxshelf/issues/63)). In transport mode
+  the errors of every file across both phases before stopping, so one `--dry-run` lists both pages over the
+  limits as rendered and valid pages pushed over the limits by link rewriting (treating links to failed
+  phase-one files as unresolved). In transport mode
   (below) the purifier receives the HTML as the transport rewrite serializes it, where a non-breaking space is
   `&nbsp;`, six bytes instead of two; the mirror reports the bytes it generated, so a page refused only for
   that reason is reported as meeting another limit. The node limit counts parser nodes, three of them the
@@ -187,30 +187,23 @@ The folder becomes one book, so every relative link between its files can resolv
   issue [#58](https://github.com/bowerbird-si/oxshelf/issues/58) tracks it, with the requirements those rounds
   produced, for its own design and review.
 - Reads sanitize as 0.3.2 does: one purifier call, through `ContentOptions::prepare` or
-  `ContentOptions::sanitize_for_read`, which never writes. A stored page can still be over the limits when it
-  is read: link rewrites after a rename store without a size check, as in 0.3, and the serialization the
-  purifier measures can be longer than the stored bytes. Such a page reads as in 0.3.2: the page view, its
-  headings, page includes and the HTML and plain-text exports return an error (the knowledge graph's own view
-  reads link metadata and still answers); the REST page read returns it sanitized in parts with the splitter
-  0.3 uses for large include sources; the Markdown export converts the stored HTML. Showing such pages in
-  parts on every surface was built for this release and left out of it, because no test showed the split
-  output stable for every position the splitter can choose. Package issue
-  [#61](https://github.com/bowerbird-si/oxshelf/issues/61) tracks both the rewrite and the display. Tests pin
-  the 0.3.2 behaviour.
-- Pages are stored as 0.3.1 stores them, with one exception: the line-feed fix below.
-- Transport and ordinary spelling. Pages with a checkbox, a diagram or a `data-oxshelf-` attribute are
-  sanitized in transport mode, which writes void elements without a slash (`<br>`); other pages get the
-  purifier's own form (`<br />`). The mode is chosen from the HTML before sanitizing, so when sanitizing
-  removes the last marker, or entity decoding creates one, the write and later reads can spell the page
-  differently. The tree is the same. This is 0.3.1 behaviour and stays: sanitizing once more in the new
-  mode was tried and withdrawn, because it changed what 0.3.1 accepts and how it reads. A fix that
-  switches modes in neither direction is tracked as package issue #57.
-- Transport mode puts back the line feed that HTML parsing drops straight after `<pre>` and `<listing>`, so
-  blank lines at the start of a code block survive saving: the stored HTML and the HTML that REST and MCP
-  return keep them. Display paths that parse and serialize the page again (the reader's heading projection,
-  the knowledge graph, page includes) drop the first one because they do not write it back. That is 0.3
-  behaviour, tracked as [#60](https://github.com/bowerbird-si/oxshelf/issues/60). The mirror's own
-  serializations put it back.
+  `ContentOptions::sanitize_for_read`, which never writes. Link rewrites after a rename validate the rewritten
+  HTML against the sanitizer when content filtering is on and leave a referring page untouched (relying on
+  slug history) rather than storing HTML that readers would refuse. Legacy imports already stored over the
+  limits read as in 0.3.2: the page view, its headings, page includes and the HTML and plain-text exports
+  return an error (the knowledge graph's own view reads link metadata and still answers); the REST page read
+  returns it sanitized in parts with the splitter 0.3 uses for large include sources; the Markdown export
+  converts the stored HTML.
+- Transport and ordinary spelling. Transport mode is triggered only by actual `div[drawio-diagram]`,
+  `input[type=checkbox]`, or spoofed `data-oxshelf-diagram` / `data-oxshelf-checkbox` attributes — never by
+  plain text or entity-decoded text — and restores only those markers directly on the purifier's output so
+  both modes serialize void elements identically (`<br />`, `<hr />`, `<img … />`) and write and read always
+  agree byte for byte.
+- Every DOM parse-and-serialize path (transport mode, mirror rendering, page view heading projection,
+  knowledge-graph link projection, page includes, link rewrites, and HTML filter fallback) restores the
+  initial line feed HTML parsing drops after `<pre>`, `<listing>`, and `<textarea>` via the shared
+  `oxshelf_core::entities::restore_initial_line_feeds` helper, so blank lines at the start of `<pre>` blocks
+  survive storage, display, and API rendering.
 - Pages stored by 0.3.1, each case with a test:
   - line feeds: a stored page with a checkbox, diagram or `data-oxshelf-` attribute reads with the same
     text and tree; blank lines that a 0.3.1 save had already dropped stay lost, and a single line feed
@@ -346,10 +339,8 @@ has its own. It must never let a restriction lapse silently:
   links changed once all targets are published, and the transaction commits. An empty plan commits
   nothing. Any failure rolls the whole run back: there is no partial state. The run exits 1, or 2 for a
   usage error, such as a book that another key claimed while this run waited for the lock.
-- The domain lock serialises runs, `mirror:detach`, book deletion and every other write, with one exception
-  carried over from 0.3: on PostgreSQL and MariaDB, `bookstack:clear-activity`, `bookstack:clear-views` and
-  `bookstack:clear-revisions` delete rows without it
-  ([#59](https://github.com/bowerbird-si/oxshelf/issues/59)). A large first run holds the lock for its
+- The domain lock serialises runs, `mirror:detach`, book deletion, maintenance clears (`bookstack:clear-activity`,
+  `bookstack:clear-views`, `bookstack:clear-revisions`) and every other write. A large first run holds the lock for its
   duration; the guide says to schedule first runs of large folders when writers are quiet.
 - A run waits for the lock as other writers do. MariaDB and MySQL give up after 15 seconds and SQLite after
   about 20; PostgreSQL waits until the lock is free. A run that gives up exits 1 with nothing saved, and a

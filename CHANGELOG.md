@@ -6,9 +6,34 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-22
+
 ### Fixed
 
-- The getting-started and operations guides named the 0.3.2 container image; they now name 0.4.0 (#66).
+- **Maintenance clear commands now take the domain lock (#59):** `bookstack:clear-activity`,
+  `bookstack:clear-views`, and `bookstack:clear-revisions` now open a domain-locked transaction via
+  `Repository::begin_domain_transaction` so they serialize with editor saves, revision restores, and
+  Markdown folder mirror runs on PostgreSQL, MySQL, and MariaDB.
+- **Link rewrites no longer store pages past sanitizer limits (#61):** `ReferenceUpdater` validates
+  rewritten page and container HTML against the HTML sanitizer when content filtering is enabled and
+  leaves a near-limit referring page untouched (relying on slug history to keep existing links working)
+  rather than saving HTML that readers would refuse.
+- **Mirror dry runs report phase-one and phase-two oversized pages together (#63):** when phase-one
+  rendering finds source errors, `oxshelf mirror:markdown` still runs phase-two link rewriting over valid
+  files (treating links to failed files as unresolved) so one run lists every page over the sanitizer
+  limits, including pages pushed over only after link rewriting.
+- **Consistent sanitizer serialization across transport markers (#57):** transport mode is now triggered
+  only by real `div[drawio-diagram]`, `input[type=checkbox]`, or spoofed `data-oxshelf-diagram` /
+  `data-oxshelf-checkbox` element attributes (never plain or entity-decoded text), and restores only
+  those markers directly on purifier output so stored and read HTML always agree byte for byte.
+- **Leading blank lines preserved in `<pre>` blocks across reader and API (#60):** exported the shared
+  `oxshelf_core::entities::restore_initial_line_feeds` helper and applied it before serialization across
+  the page reader heading projection, knowledge-graph projection, page includes (`render_fragment` and
+  `repair_ids`), HTML link rewrites, and legacy HTML filtering.
+- **MariaDB domain-lock test stability (#56):** `m2c_http::web_image_editor_reloads_revoked_grants_under_domain_lock`
+  now matches the worker connection's exact `CONNECTION_ID()` instead of relying on MySQL-specific
+  `information_schema.processlist.INFO` parameter formatting.
+- The getting-started and operations guides now name the current container image (#66).
 
 ## [0.4.0] - 2026-12-20
 

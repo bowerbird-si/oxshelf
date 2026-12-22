@@ -344,6 +344,7 @@ fn render_fragment(
         return Err(io::Error::other("include input limit"));
     }
     let doc = Document::fragment(html);
+    crate::entities::restore_initial_line_feeds(&doc);
     let output = expansion
         .children(&doc.html_root(), 0, &mut None)?
         .into_iter()
@@ -485,6 +486,7 @@ impl Expansion<'_> {
             .ok_or_else(|| io::Error::other("include parsing limit"))?;
         self.ancestry.push(id);
         let doc = Document::fragment(html.as_str());
+        crate::entities::restore_initial_line_feeds(&doc);
         let root = doc.html_root();
         generate_bookmarks(&doc);
         let (mut pieces, block) = match section {
@@ -620,6 +622,7 @@ fn repair_ids(html: &str, mut limit: usize) -> io::Result<String> {
             }
         }
     }
+    crate::entities::restore_initial_line_feeds(&doc);
     serialize_node(&doc.html_root(), TraversalScope::ChildrenOnly(None), &mut limit)
 }
 
@@ -747,5 +750,18 @@ mod tests {
             "{:?}",
             conv.warnings
         );
+    }
+
+    #[test]
+    fn render_fragment_and_repair_ids_preserve_pre_leading_blank_lines() {
+        let cache = HashMap::from([(2, Some("<pre id=\"snippet\">\n\nIncluded</pre>".into()))]);
+        let input = "<pre>\n\nOuter</pre><p>{{@2}}</p><p>{{@2#snippet}}</p>";
+        let (rendered, needed) = render_fragment(input, 1, &cache, MAX_INCLUDED_BYTES).unwrap();
+        assert!(needed.is_empty());
+        assert!(rendered.contains("<pre>\n\nOuter</pre>"), "{rendered}");
+        assert_eq!(rendered.matches("\n\nIncluded</pre>").count(), 2, "{rendered}");
+        let repaired = repair_ids(&rendered, MAX_INCLUDED_BYTES).unwrap();
+        assert!(repaired.contains(">\n\nOuter</pre>"), "{repaired}");
+        assert_eq!(repaired.matches("\n\nIncluded</pre>").count(), 2, "{repaired}");
     }
 }

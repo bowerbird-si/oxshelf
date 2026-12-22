@@ -90,6 +90,15 @@ impl App {
     }
 
     async fn new_with_user(fixture: &Fixture, options: &[(&str, &str)], reader: Option<u32>) -> Result<Self> {
+        Self::new_with_repo(fixture, fixture.repo.clone(), options, reader).await
+    }
+
+    async fn new_with_repo(
+        fixture: &Fixture,
+        repo: oxshelf_core::repository::Repository,
+        options: &[(&str, &str)],
+        reader: Option<u32>,
+    ) -> Result<Self> {
         let root = tempfile::tempdir()?;
         for dir in ["resources/views", "resources/icons", "lang"] {
             copy(&Path::new(SOURCE).join(dir), &root.path().join(dir))?;
@@ -111,11 +120,7 @@ impl App {
             .await?;
         for (session, id) in [(SESSION, Some(1)), (READER_SESSION, reader)] {
             let Some(id) = id else { continue };
-            let user = fixture
-                .repo
-                .session_user(id)
-                .await?
-                .ok_or("missing seeded member")?;
+            let user = repo.session_user(id).await?.ok_or("missing seeded member")?;
             services.sessions.write(
                 session,
                 &serde_json::to_vec(&json!({
@@ -124,7 +129,7 @@ impl App {
                 }))?,
             )?;
         }
-        let router = web_router(WebApp::new(config, fixture.repo.clone(), services, root.path())?);
+        let router = web_router(WebApp::new(config, repo, services, root.path())?);
         Ok(Self {
             root,
             router,
@@ -1016,8 +1021,22 @@ async fn web_image_editor_reloads_revoked_grants_under_domain_lock() -> Result {
                 },
             )
             .await?;
+        let roles = f.table("roles");
+        let permission_role = f.table("permission_role");
+        let role_permissions = f.table("role_permissions");
+        let prefix = TablePrefix::new(
+            roles
+                .trim_matches('`')
+                .strip_suffix("roles")
+                .ok_or("missing test prefix")?,
+        )?;
+        let app_pool = sqlx::mysql::MySqlPoolOptions::new()
+            .max_connections(1)
+            .connect_with((*f.pool.connect_options()).clone())
+            .await?;
+        let app_repo = oxshelf_core::repository::Repository::new(app_pool.clone(), prefix.clone());
         let stale_actor = f.repo.user_context(user.id).await?;
-        let mut app = App::new_with_user(&f, &[], Some(user.id)).await?;
+        let mut app = App::new_with_repo(&f, app_repo, &[], Some(user.id)).await?;
         let png = Image::create(46, 22)?.to_png()?.into_bytes();
         let image = app
             .upload(Method::POST, "/images/gallery", target_page, "KeepMe.png", &png)
@@ -1028,21 +1047,17 @@ async fn web_image_editor_reloads_revoked_grants_under_domain_lock() -> Result {
         let file = format!("{route}/file");
         let replacement = Image::create(13, 17)?.to_png()?.into_bytes();
         app.session = READER_SESSION;
-
-        let roles = f.table("roles");
-        let permission_role = f.table("permission_role");
-        let role_permissions = f.table("role_permissions");
-        let prefix = TablePrefix::new(
-            roles
-                .trim_matches('`')
-                .strip_suffix("roles")
-                .ok_or("missing test prefix")?,
-        )?;
         let pool: DbPool = f.pool.clone().into();
+        // Capture the exact connection ID that `rename_req` will reuse on its
+        // 1-connection pool so the lock-wait check does not depend on how
+        // MySQL vs MariaDB formats bound prepared statements in processlist.INFO.
+        let worker_conn_id: u64 = sqlx::query_scalar("SELECT CONNECTION_ID()")
+            .fetch_one(&app_pool)
+            .await?;
 
         // Hold the domain lock, wait until the authenticated PUT has loaded its
-        // pre-revocation UserContext and is blocked in MySQL's GET_LOCK wait,
-        // then revoke the image grants before releasing the lock.
+        // pre-revocation UserContext and is blocked in GET_LOCK wait, then
+        // revoke the image grants before releasing the lock.
         let mut lock = pool.begin_domain(&prefix).await?;
         let mut rename_req = Box::pin(app.request(
             Method::PUT,
@@ -1051,15 +1066,14 @@ async fn web_image_editor_reloads_revoked_grants_under_domain_lock() -> Result {
             &[("content-type", "application/x-www-form-urlencoded")],
             Body::from("name=StaleRename"),
         ));
-        let lock_pattern = format!("%:oxshelf:domain:%{}%", prefix.as_str());
         let mut waited_on_lock = false;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline {
             let waiting: i64 = oxshelf_core::db::query_scalar(AssertSqlSafe(
                 "SELECT COUNT(*) FROM information_schema.processlist \
-                 WHERE ID <> CONNECTION_ID() AND STATE = 'User lock' AND INFO LIKE ?",
+                 WHERE ID = ? AND STATE = 'User lock'",
             ))
-            .bind(&lock_pattern)
+            .bind(worker_conn_id)
             .fetch_one(&mut *lock)
             .await?;
             if waiting > 0 {

@@ -277,6 +277,10 @@ pub enum Problem {
 pub struct HierarchyError(Vec<Problem>);
 
 impl HierarchyError {
+    pub(crate) fn new(problems: Vec<Problem>) -> Self {
+        Self(problems)
+    }
+
     /// Returns problems in stable traversal order.
     ///
     /// ~~~
@@ -545,15 +549,7 @@ impl Builder<'_> {
     }
 }
 
-/// Builds the graph of mirrored entities and accumulates source errors.
-///
-/// ~~~
-/// use oxshelf_core::mirror::{hierarchy::build, scan::FolderIndex};
-/// let tree = build(&FolderIndex::default(), "id")?;
-/// assert!(tree.targets.is_empty());
-/// # Ok::<(), oxshelf_core::mirror::hierarchy::HierarchyError>(())
-/// ~~~
-pub fn build(index: &FolderIndex, id_key: &str) -> Result<Tree, HierarchyError> {
+pub(crate) fn build_partial(index: &FolderIndex, id_key: &str) -> (Tree, Vec<Problem>) {
     let (folders, mut problems) = gather(index);
     let mut pages = BTreeMap::new();
     let mut identities = BTreeMap::<String, &str>::new();
@@ -596,9 +592,6 @@ pub fn build(index: &FolderIndex, id_key: &str) -> Result<Tree, HierarchyError> 
         }
         generated_items.insert(path, item);
     }
-    if !problems.is_empty() {
-        return Err(HierarchyError(problems));
-    }
     let mut builder = Builder {
         tree: Tree::default(),
         folders,
@@ -606,7 +599,23 @@ pub fn build(index: &FolderIndex, id_key: &str) -> Result<Tree, HierarchyError> 
         generated: generated_items,
     };
     builder.emit("", Placement::default(), 0);
-    Ok(builder.tree)
+    (builder.tree, problems)
+}
+
+/// Builds the graph of mirrored entities and accumulates source errors.
+///
+/// ~~~
+/// use oxshelf_core::mirror::{hierarchy::build, scan::FolderIndex};
+/// let tree = build(&FolderIndex::default(), "id")?;
+/// assert!(tree.targets.is_empty());
+/// # Ok::<(), oxshelf_core::mirror::hierarchy::HierarchyError>(())
+/// ~~~
+pub fn build(index: &FolderIndex, id_key: &str) -> Result<Tree, HierarchyError> {
+    let (tree, problems) = build_partial(index, id_key);
+    if !problems.is_empty() {
+        return Err(HierarchyError(problems));
+    }
+    Ok(tree)
 }
 
 #[cfg(test)]

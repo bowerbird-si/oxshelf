@@ -268,7 +268,10 @@ impl CrossLinkParser {
                 changed = true;
             }
         }
-        changed.then(|| doc.html_root().inner_html().to_string())
+        changed.then(|| {
+            crate::entities::restore_initial_line_feeds(&doc);
+            doc.html_root().inner_html().to_string()
+        })
     }
 
     pub(super) fn rewrite_markdown(&self, markdown: &str, paths: &HashMap<Target, Target>) -> Option<String> {
@@ -648,6 +651,20 @@ mod tests {
         assert_eq!(
             updated,
             format!("{}{code}", ordinary.replace("/books/old", "/books/new"))
+        );
+    }
+
+    #[test]
+    fn rewrite_html_preserves_pre_leading_blank_lines() {
+        let config = OxShelfConfig::from_pairs([("APP_URL", "https://wiki.test")]).unwrap();
+        let parser = CrossLinkParser::from_config(&config);
+        let paths = HashMap::from([(Target::Book("old".into()), Target::Book("new".into()))]);
+        let html = r#"<p><a href="/books/old">Docs</a></p><pre>\n\nNotes</pre>"#;
+        let html = html.replace("\\n", "\n");
+        let updated = parser.rewrite_html(&html, &paths).unwrap();
+        assert_eq!(
+            updated,
+            "<p><a href=\"/books/new\">Docs</a></p><pre>\n\nNotes</pre>"
         );
     }
 }

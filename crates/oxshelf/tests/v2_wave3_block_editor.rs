@@ -4597,6 +4597,67 @@ async fn reader_surfaces_reject_unstable_stored_html_except_markdown_export() ->
 }
 
 #[tokio::test]
+async fn reader_and_api_preserve_leading_blank_lines_in_pre_blocks() -> Result {
+    let wiki = Wiki::new(true).await?;
+    let token = wiki.token().await?;
+    let target = wiki
+        .page(
+            "Pre Target",
+            "wysiwyg",
+            "<pre id=\"inc-code\">\n\nIncluded</pre>",
+            None,
+        )
+        .await?;
+    let source_html = format!(
+        "<h2>Code</h2><pre>\n\nNotes</pre><p>See [[Pre Target]] and {{{{@{}#inc-code}}}}</p>",
+        target.entity.key.id
+    );
+    let page = wiki.page("Pre Host", "wysiwyg", &source_html, None).await?;
+    assert!(page.html.contains("<pre>\n\nNotes</pre>"), "{}", page.html);
+
+    // Web reader runs PageIncludeParser, graph::page_prose_for_actor_with_anchors,
+    // and wiki::v2_prose_for_actor_inner (heading projection).
+    let path = wiki.path(&page);
+    let response = wiki
+        .request(Method::GET, &path, None, Some(SESSION), false)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.text().await?;
+    let props = crate::inertia_test::parse_props(&body).ok_or("missing Wiki/PageShow props")?;
+    let reader_html = props["screen"]["html"]
+        .as_str()
+        .ok_or_else(|| format!("missing screen.html in props: {props}"))?;
+    assert!(
+        reader_html.contains(">\n\nNotes</pre>"),
+        "web reader dropped leading <pre> blank line: {reader_html}"
+    );
+    assert!(
+        reader_html.contains("\n\nIncluded</pre>"),
+        "web reader dropped leading <pre> blank line from include: {reader_html}"
+    );
+
+    // REST API renders HTML via PageIncludeParser::render_api.
+    let response = wiki
+        .client
+        .get(format!("{}/api/pages/{}", wiki.base, page.entity.key.id))
+        .header("authorization", token)
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: Value = response.json().await?;
+    let api_html = payload["html"].as_str().ok_or("missing REST html")?;
+    assert!(
+        api_html.contains("<pre>\n\nNotes</pre>") || api_html.contains(">\n\nNotes</pre>"),
+        "REST API dropped leading <pre> blank line: {api_html}"
+    );
+    assert!(
+        api_html.contains("\n\nIncluded</pre>"),
+        "REST API dropped leading <pre> blank line from include: {api_html}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn tags_only_publish_records_version_for_all_sources() -> Result {
     let wiki = Wiki::new(true).await?;
     for mode in ["html", "blocks", "markdown"] {

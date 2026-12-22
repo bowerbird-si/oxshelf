@@ -150,28 +150,32 @@ async fn run_before_apply(
         state
     };
     let index = scan::scan(folder)?;
-    let tree = hierarchy::build(&index, options.id_key)?;
+    let (tree, mut problems) = hierarchy::build_partial(&index, options.id_key);
     let desired = Desired::new(&index, &tree, &bases);
     let root = repo
         .app_base_url
         .as_ref()
         .map_or("", |url| url.as_str().trim_end_matches('/'));
     let page_url = |id| format!("{root}/link/{id}");
-    let build_plan = |state: &MirrorState| {
-        plan::build(
-            desired,
-            &state.live,
-            options.allow_restricted_removal,
-            |kind, id, _| match kind {
-                Kind::Page => page_url(id),
-                Kind::Chapter => {
-                    let slug = state.slugs.get(&id).map_or_else(|| id.to_string(), Clone::clone);
-                    format!("{root}/books/{}/chapter/{slug}", state.book_slug)
-                }
-            },
-        )
+    let build_plan = |state: &MirrorState, allow_restricted: bool| {
+        plan::build(desired, &state.live, allow_restricted, |kind, id, _| match kind {
+            Kind::Page => page_url(id),
+            Kind::Chapter => {
+                let slug = state.slugs.get(&id).map_or_else(|| id.to_string(), Clone::clone);
+                format!("{root}/books/{}/chapter/{slug}", state.book_slug)
+            }
+        })
     };
-    let mut initial = build_plan(&observed)?;
+    if !problems.is_empty() {
+        // Still run phase-two link rewriting on valid files so one run lists
+        // pages pushed over sanitizer limits by link rewriting too, treating
+        // links to failed phase-one files as unresolved.
+        if let Err(plan::PlanError::Render(render_errors)) = build_plan(&observed, true) {
+            problems.extend(render_errors.into_iter().map(hierarchy::Problem::Render));
+        }
+        return Err(Error::Hierarchy(hierarchy::HierarchyError::new(problems)));
+    }
+    let mut initial = build_plan(&observed, options.allow_restricted_removal)?;
     if options.dry_run {
         initial.describe_preview();
     }
@@ -186,7 +190,7 @@ async fn run_before_apply(
     let actor = repo.user_context_on(&mut tx, actor.id()).await?;
     let current = load_state(&repo, &mut tx, &actor, book_slug, options.id_key).await?;
     if current != observed {
-        initial = build_plan(&current)?;
+        initial = build_plan(&current, options.allow_restricted_removal)?;
         if is_unchanged(&current, &initial) {
             tx.rollback().await?;
             return Ok(initial.report);

@@ -435,6 +435,7 @@ fn decorate_prose(
             }
         }
     }
+    oxshelf_core::entities::restore_initial_line_feeds(&doc);
     doc.html_root().inner_html().to_string()
 }
 

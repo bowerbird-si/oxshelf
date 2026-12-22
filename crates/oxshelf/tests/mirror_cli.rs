@@ -246,6 +246,77 @@ async fn mirror_dry_run_reports_every_page_over_the_sanitizer_limits()
     Ok(())
 }
 
+#[tokio::test]
+async fn mirror_dry_run_reports_phase_one_and_phase_two_oversized_pages_together()
+-> Result<(), Box<dyn std::error::Error>> {
+    use oxshelf_core::db::query_scalar;
+
+    let root = tempfile::tempdir()?;
+    let db = root.path().join("wiki.sqlite");
+    let pool = DbPool::connect(DbKind::Sqlite, &format!("sqlite://{}?mode=rwc", db.display()), 2).await?;
+    let prefix = TablePrefix::new("mirror_")?;
+    schema::migrate_db(&pool, &prefix).await?;
+    let repo = Repository::new(pool.clone(), prefix);
+    let actor = repo.user_context(1).await?;
+    let book = repo
+        .create_book(
+            &actor,
+            &ContainerInput {
+                name: "Manual",
+                ..Default::default()
+            },
+        )
+        .await?;
+    let folder = tempfile::tempdir()?;
+    std::fs::write(folder.path().join("target.md"), "# Target\n\nValid page.\n")?;
+    std::fs::write(
+        folder.path().join("phase1.md"),
+        format!("<p>{}</p>\n", "x".repeat(1_048_576)),
+    )?;
+    // Passes phase-one prepare (< 1,048,576 bytes), then grows past 1,048,576 bytes
+    // in phase two once links to target.md expand to full wiki URLs, while also
+    // exercising a link to the failed phase-one file (treated as unresolved).
+    let links = concat!(
+        r#"<p><a href="target.md">1</a><a href="target.md">2</a>"#,
+        r#"<a href="target.md">3</a><a href="target.md">4</a>"#,
+        r#"<a href="phase1.md">broken</a></p>"#,
+    );
+    let fill = 1_048_576 - links.len() - "<p></p>".len() - 4;
+    let phase2_html = format!("{links}<p>{}</p>", "y".repeat(fill));
+    assert!(phase2_html.len() < 1_048_576);
+    std::fs::write(folder.path().join("phase2.md"), &phase2_html)?;
+
+    let path = folder.path().to_str().ok_or("non-UTF-8 fixture path")?;
+    for (mode, args) in [
+        (
+            "dry run",
+            ["mirror:markdown", path, "--book=manual", "--dry-run"].as_slice(),
+        ),
+        ("real run", ["mirror:markdown", path, "--book=manual"].as_slice()),
+    ] {
+        let failure = invoke(root.path(), args)?;
+        let stderr = String::from_utf8_lossy(&failure.stderr);
+        assert_eq!(failure.status.code(), Some(1), "{mode}: {stderr}");
+        assert!(
+            stderr.contains("phase1.md: too large for the HTML sanitizer:"),
+            "{mode}: missing phase1 diagnostic: {stderr}"
+        );
+        assert!(
+            stderr.contains("phase2.md: too large for the HTML sanitizer:"),
+            "{mode}: missing phase2 diagnostic: {stderr}"
+        );
+        assert!(failure.stdout.is_empty(), "{mode}: stdout must be empty");
+
+        let pages: i64 =
+            query_scalar("SELECT COUNT(*) FROM mirror_entities WHERE type = 'page' AND book_id = ?")
+                .bind(book.entity.key.id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(pages, 0, "{mode}: pages saved in the book");
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn mirror_exit_codes_distinguish_saved_changes_from_failed_runs()

@@ -1563,3 +1563,258 @@ fn config_and_cli_help_document_engine_scope_and_all_commands() -> Result {
     assert!(help.contains("oxshelf:migrate-from-bookstack"));
     Ok(())
 }
+
+#[tokio::test]
+async fn clear_commands_wait_for_domain_lock_mysql_or_mariadb() -> Result {
+    use oxshelf_core::{db::DbPool, schema::TablePrefix};
+
+    live(|f| async move {
+        f.install_oxshelf().await?;
+        let config = config(&f, &[])?;
+        let prefix = TablePrefix::new(config.table_prefix().as_str())?;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+
+        exec(
+            &f,
+            format!(
+                "INSERT INTO {} (type,detail,user_id,loggable_id,loggable_type,ip) VALUES ('page_create','',1,1,'page','127.0.0.1')",
+                f.table("activities")
+            ),
+        )
+        .await?;
+        exec(
+            &f,
+            format!(
+                "INSERT INTO {} (user_id,viewable_id,viewable_type,views) VALUES (1,1,'page',1)",
+                f.table("views")
+            ),
+        )
+        .await?;
+        exec(
+            &f,
+            format!(
+                "INSERT INTO {} (page_id,name,html,text,slug,book_slug,type,markdown,revision_number) VALUES
+                 (1,'page','','','page','book','version','',1)",
+                f.table("page_revisions")
+            ),
+        )
+        .await?;
+
+        let worker_mysql = sqlx::mysql::MySqlPoolOptions::new()
+            .max_connections(1)
+            .connect_with((*f.pool.connect_options()).clone())
+            .await?;
+        let worker_pool = DbPool::from(worker_mysql.clone());
+        let holder_pool = DbPool::from(f.pool.clone());
+
+        for (cmd, table) in [
+            ("bookstack:clear-activity", "activities"),
+            ("bookstack:clear-views", "views"),
+            ("bookstack:clear-revisions", "page_revisions"),
+        ] {
+            let worker_conn_id: u64 = sqlx::query_scalar("SELECT CONNECTION_ID()")
+                .fetch_one(&worker_mysql)
+                .await?;
+            let mut lock = holder_pool.begin_domain(&prefix).await?;
+            let args = vec![cmd.to_owned()];
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let mut input: &[u8] = b"";
+            let mut clear_fut = Box::pin(cli::run(
+                &args,
+                &config,
+                root,
+                Some(&worker_pool),
+                &mut input,
+                &mut out,
+                &mut err,
+            ));
+
+            let mut waited_on_lock = false;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                let waiting: i64 = oxshelf_core::db::query_scalar(AssertSqlSafe(
+                    "SELECT COUNT(*) FROM information_schema.processlist \
+                     WHERE ID = ? AND STATE = 'User lock'",
+                ))
+                .bind(worker_conn_id)
+                .fetch_one(&mut *lock)
+                .await?;
+                if waiting > 0 {
+                    waited_on_lock = true;
+                    break;
+                }
+                tokio::select! {
+                    res = &mut clear_fut => {
+                        return Err(format!("{cmd} finished before waiting on the domain lock: {res:?}").into());
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(15)) => {}
+                }
+            }
+            assert!(waited_on_lock, "{cmd} did not wait on the domain lock");
+            let still_present: i64 = oxshelf_core::db::query_scalar(AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM {}",
+                f.table(table)
+            )))
+            .fetch_one(&mut *lock)
+            .await?;
+            assert_eq!(still_present, 1, "{cmd} mutated {table} while lock was held");
+
+            lock.commit().await?;
+            let code = clear_fut
+                .await
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            assert_eq!(code, 0, "{cmd} stderr: {}", String::from_utf8_lossy(&err));
+            assert_eq!(count(&f, table).await?, 0, "{cmd} did not clear {table}");
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn clear_commands_wait_for_domain_lock_postgres() -> Result {
+    use oxshelf_core::{
+        db::{DbKind, DbPool, query, query_scalar},
+        schema::{self, TablePrefix},
+    };
+
+    let require_pg = std::env::var_os("CI").is_some()
+        || std::env::var_os("OXSHELF_REQUIRE_POSTGRES_TESTS").as_deref() == Some("1".as_ref());
+    let pg_url = match std::env::var("TEST_POSTGRES_URL") {
+        Ok(url) if !url.trim().is_empty() => url,
+        _ if require_pg => {
+            return Err(
+                "TEST_POSTGRES_URL is required in CI or when OXSHELF_REQUIRE_POSTGRES_TESTS=1".into(),
+            );
+        }
+        _ => return Ok(()),
+    };
+
+    let suffix: u64 = rand::random();
+    let pg_schema = format!("m7c_{suffix:016x}");
+    let mut isolated_url = url::Url::parse(&pg_url)?;
+    isolated_url
+        .query_pairs_mut()
+        .append_pair("options[search_path]", &pg_schema);
+
+    let admin_pg = DbPool::connect(DbKind::Postgres, &pg_url, 2).await?;
+    query(AssertSqlSafe(format!("CREATE SCHEMA {pg_schema}")))
+        .execute(&admin_pg)
+        .await?;
+
+    let test_result: Result = async {
+        let holder_pool = DbPool::connect(DbKind::Postgres, isolated_url.as_str(), 2).await?;
+        let worker_pool = DbPool::connect(DbKind::Postgres, isolated_url.as_str(), 1).await?;
+        let prefix = TablePrefix::new("clr_")?;
+        schema::migrate_db(&holder_pool, &prefix).await?;
+
+        let config = OxShelfConfig::from_pairs([
+            ("DB_CONNECTION", "pgsql"),
+            ("DB_TABLE_PREFIX", prefix.as_str()),
+            ("APP_URL", "https://wiki.example.test"),
+            ("MAIL_DRIVER", "array"),
+            ("CACHE_DRIVER", "array"),
+        ])?;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+
+        let tbl = |name: &str| prefix.quoted_table(DbKind::Postgres, name);
+        query(AssertSqlSafe(format!(
+            "INSERT INTO {} (type,detail,user_id,loggable_id,loggable_type,ip) VALUES ('page_create','',1,1,'page','127.0.0.1')",
+            tbl("activities")
+        )))
+        .execute(&holder_pool)
+        .await?;
+        query(AssertSqlSafe(format!(
+            "INSERT INTO {} (user_id,viewable_id,viewable_type,views) VALUES (1,1,'page',1)",
+            tbl("views")
+        )))
+        .execute(&holder_pool)
+        .await?;
+        query(AssertSqlSafe(format!(
+            "INSERT INTO {} (page_id,name,html,text,slug,book_slug,type,markdown,revision_number) VALUES
+             (1,'page','','','page','book','version','',1)",
+            tbl("page_revisions")
+        )))
+        .execute(&holder_pool)
+        .await?;
+
+        let worker_pid: i32 = query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&worker_pool)
+            .await?;
+
+        for (cmd, table) in [
+            ("bookstack:clear-activity", "activities"),
+            ("bookstack:clear-views", "views"),
+            ("bookstack:clear-revisions", "page_revisions"),
+        ] {
+            let mut lock = holder_pool.begin_domain(&prefix).await?;
+            let args = vec![cmd.to_owned()];
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let mut input: &[u8] = b"";
+            let mut clear_fut = Box::pin(cli::run(
+                &args,
+                &config,
+                root,
+                Some(&worker_pool),
+                &mut input,
+                &mut out,
+                &mut err,
+            ));
+
+            let mut waited_on_lock = false;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                let waiting: i64 = query_scalar(
+                    "SELECT COUNT(*) FROM pg_locks WHERE pid = ? AND locktype = 'advisory' AND NOT granted",
+                )
+                .bind(worker_pid)
+                .fetch_one(&mut *lock)
+                .await?;
+                if waiting > 0 {
+                    waited_on_lock = true;
+                    break;
+                }
+                tokio::select! {
+                    res = &mut clear_fut => {
+                        return Err(format!("{cmd} finished before waiting on the Postgres domain lock: {res:?}").into());
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(15)) => {}
+                }
+            }
+            assert!(waited_on_lock, "{cmd} did not wait on the Postgres domain lock");
+            let still_present: i64 = query_scalar(AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM {}",
+                tbl(table)
+            )))
+            .fetch_one(&mut *lock)
+            .await?;
+            assert_eq!(still_present, 1, "{cmd} mutated {table} while lock was held");
+
+            lock.commit().await?;
+            let code = clear_fut
+                .await
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            assert_eq!(code, 0, "{cmd} stderr: {}", String::from_utf8_lossy(&err));
+            let remaining: i64 = query_scalar(AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM {}",
+                tbl(table)
+            )))
+            .fetch_one(&holder_pool)
+            .await?;
+            assert_eq!(remaining, 0, "{cmd} did not clear {table}");
+        }
+        Ok(())
+    }
+    .await;
+
+    let _ = query(AssertSqlSafe(format!(
+        "DROP SCHEMA IF EXISTS {pg_schema} CASCADE"
+    )))
+    .execute(&admin_pg)
+    .await;
+    test_result
+}

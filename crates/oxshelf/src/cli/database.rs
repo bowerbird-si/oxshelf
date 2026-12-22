@@ -22,9 +22,10 @@ pub(super) async fn clear(
         _ => return Err(invalid("unknown clear operation")),
     };
     let table = ctx.table(name);
-    let mut tx = ctx.pool.begin_write().await?;
+    let repo = oxshelf_core::repository::Repository::new(ctx.pool.clone(), ctx.config.table_prefix().clone());
+    let mut tx = repo.begin_domain_transaction().await?;
     let count = query(AssertSqlSafe(format!("DELETE FROM {table}{condition}")))
-        .execute(&mut *tx)
+        .execute(tx.conn())
         .await?
         .rows_affected();
     tx.commit().await?;

@@ -230,7 +230,9 @@ async fn sqlite() -> Result {
 }
 
 #[tokio::test]
-async fn reference_rewrite_can_grow_a_stored_page_past_the_sanitizer_limit() -> Result {
+async fn reference_rewrite_skips_page_that_would_exceed_sanitizer_limit() -> Result {
+    use oxshelf_core::entities::SlugHistory;
+
     const LIMIT: usize = 1_048_576;
     let ns = multi_engine::Namespace::create(DbKind::Sqlite).await?;
     let pool = DbPool::connect(ns.kind, ns.url.as_str(), 2).await?;
@@ -261,7 +263,7 @@ async fn reference_rewrite_can_grow_a_stored_page_past_the_sanitizer_limit() -> 
     assert_eq!(target.entity.slug, "a");
     let href = format!("/books/{}/page/a", book.entity.slug);
     let link = format!(r#"<p><a href="{href}">A</a></p>"#);
-    // Keep a closing tag near the legacy reader's midpoint after the rewrite.
+    // Keep a closing tag near the legacy reader's midpoint.
     let first = "x".repeat(LIMIT / 2 - link.len() - 64);
     let last = "y".repeat(LIMIT - 4 - link.len() - first.len() - 14);
     let html = format!("{link}<p>{first}</p><p>{last}</p>");
@@ -282,6 +284,20 @@ async fn reference_rewrite_can_grow_a_stored_page_past_the_sanitizer_limit() -> 
     assert_eq!(source.html.len(), LIMIT - 4);
     assert_eq!(source.revision_count, 1);
 
+    let small = repo
+        .create_page(
+            &actor,
+            book.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("Small Referrer"),
+                editor: Some("wysiwyg"),
+                html: Some(&link),
+                ..Default::default()
+            },
+        )
+        .await?;
+
     let renamed = repo
         .update_page(
             &actor,
@@ -294,25 +310,28 @@ async fn reference_rewrite_can_grow_a_stored_page_past_the_sanitizer_limit() -> 
         .await?;
     assert_eq!(renamed.entity.slug, "a-much-longer-title-for-the-target-page");
     let new_href = format!("/books/{}/page/{}", book.entity.slug, renamed.entity.slug);
+
+    // The near-limit referrer stays untouched and readable on every surface,
+    // while slug history keeps its existing link resolving to the renamed page.
     let stored = repo.page(source.entity.key.id).await?.ok_or("missing source")?;
-    assert!(stored.html == source.html.replace(&href, &new_href));
-    assert_eq!(stored.html.len(), LIMIT - 4 + new_href.len() - href.len());
-    assert!(stored.html.len() > LIMIT);
-    assert_eq!(stored.revision_count, 2);
+    assert!(stored.html == source.html);
+    assert_eq!(stored.html.len(), LIMIT - 4);
+    assert_eq!(stored.revision_count, 1);
     let parser = PageIncludeParser::new(&repo, &actor);
-    let is_resource_limit = |error| {
-        matches!(
-            error,
-            DomainError::Html(laravel_rust_purifier::PurifierError::ResourceLimit)
-        )
-    };
-    assert!(
-        ContentOptions::default()
-            .prepare(&stored.html)
-            .is_err_and(is_resource_limit)
-    );
-    assert!(parser.render(&stored).await.is_err_and(is_resource_limit));
+    assert!(ContentOptions::default().prepare(&stored.html)?.1 == stored.html);
+    assert!(parser.render(&stored).await? == stored.html);
     assert!(parser.render_api(&stored).await? == stored.html);
+    assert_eq!(
+        SlugHistory::new(&repo)
+            .lookup_entity_id_using_slugs(&actor, EntityType::Page, "a", Some(&book.entity.slug))
+            .await?,
+        Some(target.entity.key.id)
+    );
+
+    // Ordinary referrers within the sanitizer limits still have their links rewritten.
+    let small_after = repo.page(small.entity.key.id).await?.ok_or("missing small")?;
+    assert_eq!(small_after.html, link.replace(&href, &new_href));
+    assert_eq!(small_after.revision_count, 2);
     Ok(())
 }
 

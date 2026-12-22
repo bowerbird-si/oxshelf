@@ -3659,6 +3659,7 @@ async fn v2_prose_for_actor_inner(
         node.set_attr("id", &id);
     }
     let toc_prefix = unique_toc_prefix(&ids);
+    oxshelf_core::entities::restore_initial_line_feeds(&doc);
     let html = doc.html_root().inner_html().to_string();
     let rows = serde_json::to_value(page_headings(&html)).map_err(|_| Failure::Internal)?;
     Ok((html, v2_headings(&rows), toc_prefix))
