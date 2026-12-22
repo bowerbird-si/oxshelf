@@ -615,6 +615,72 @@ async fn legacy_transport_canonical_revisions_restore_and_migrate_urls() -> Resu
         tampered_rev_doc.is_none(),
         "tampered revision HTML must not falsely match canonical doc"
     );
+
+    // Pre-0.4.1 revisions that triggered transport serialization only via literal
+    // marker text (such as `drawio-diagram` in prose) must also keep their canonical doc.
+    let text_marker_page = repo
+        .create_page(
+            &actor,
+            book.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("Marker Text"),
+                editor: Some("wysiwyg"),
+                html: Some("<p>Init</p>"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let text_marker_doc = from_html("<p>drawio-diagram<br>Notes</p>").doc;
+    let tm_pub = repo
+        .publish_page_doc(
+            &actor,
+            text_marker_page.entity.key.id,
+            &PageDocPublishInput::new(
+                text_marker_doc.as_json().clone(),
+                text_marker_page.revision_count,
+                0,
+            ),
+        )
+        .await?;
+    assert!(tm_pub.page.html.contains("<br />"), "{}", tm_pub.page.html);
+    let _tm_pub2 = repo
+        .publish_page_doc(
+            &actor,
+            text_marker_page.entity.key.id,
+            &PageDocPublishInput::new(
+                from_html("<p>Later</p>").doc.as_json().clone(),
+                tm_pub.page.revision_count,
+                0,
+            ),
+        )
+        .await?;
+    let tm_rev_id: u32 = query_scalar(AssertSqlSafe(format!(
+        "SELECT id FROM {rev_table} WHERE page_id=? AND revision_number=?"
+    )))
+    .bind(text_marker_page.entity.key.id)
+    .bind(tm_pub.page.revision_count)
+    .fetch_one(&pool)
+    .await?;
+    query(AssertSqlSafe(format!("UPDATE {rev_table} SET html=? WHERE id=?")))
+        .bind(tm_pub.page.html.replace("<br />", "<br>"))
+        .bind(tm_rev_id)
+        .execute(&pool)
+        .await?;
+    let _tm_restored = repo
+        .restore_revision(&actor, text_marker_page.entity.key.id, tm_rev_id)
+        .await?;
+    let tm_restored_doc: Option<String> = query_scalar(AssertSqlSafe(format!(
+        "SELECT doc FROM {rev_docs_table} WHERE revision_id=(SELECT MAX(id) FROM {rev_table} WHERE page_id=?)"
+    )))
+    .bind(text_marker_page.entity.key.id)
+    .fetch_optional(&pool)
+    .await?
+    .flatten();
+    assert!(
+        tm_restored_doc.is_some(),
+        "pre-0.4.1 text-marker revision must keep its canonical doc on restore"
+    );
     Ok(())
 }
 

@@ -288,18 +288,17 @@ pub(crate) fn purify_wiki(input: &str) -> DomainResult<String> {
 }
 
 pub(crate) fn legacy_transport_html(rendered: &str) -> Option<String> {
-    if !wiki_maybe_uses_transport(rendered) {
+    // Match v0.4.0's exact substring trigger so pre-0.4.1 canonical revisions
+    // that used bare-void serialization — including pages with literal marker
+    // text like `<p>drawio-diagram<br>Notes</p>` — still match their doc.
+    let lowercase = rendered.to_ascii_lowercase();
+    let legacy_transport = ["<input", "drawio-diagram", "data-oxshelf-"]
+        .iter()
+        .any(|needle| lowercase.contains(needle));
+    if !legacy_transport {
         return None;
     }
     let document = dom_query::Document::fragment(rendered);
-    let has_transport = document.select("div[drawio-diagram]").exists()
-        || document.select("input[type]").nodes().iter().any(|node| {
-            node.attr("type")
-                .is_some_and(|kind| kind.eq_ignore_ascii_case("checkbox"))
-        });
-    if !has_transport {
-        return None;
-    }
     restore_initial_line_feeds(&document);
     Some(document.select("html").inner_html().into())
 }

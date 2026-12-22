@@ -168,7 +168,7 @@ jobs:
             --test wave4_hybrid_search \
             --test wave5_webhooks_digests \
             -- --ignored --test-threads=2
-          TEST_MYSQL_URL="$TEST_MARIADB_URL" cargo test --locked -p oxshelf --test integration \
+          TEST_MYSQL_URL="$TEST_MARIADB_URL" cargo test --locked -p oxshelf --test integration -- \
+            --test-threads=1 \
             m2c_http::web_image_editor_reloads_revoked_grants_under_domain_lock \
-            m7a_cli_and_meta_http::clear_commands_wait_for_domain_lock_mysql_or_mariadb \
-            -- --test-threads=1
+            m7a_cli_and_meta_http::clear_commands_wait_for_domain_lock_mysql_or_mariadb
