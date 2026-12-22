@@ -21,7 +21,7 @@ use crate::{
     activity::ActivityEvent,
     auth::UserContext,
     db::{DbConn, query_as, query_scalar},
-    entities::{ContainerPatch, ContainerWrite},
+    entities::{ContainerPatch, ContainerWrite, SlugGenerator},
     hooks::EntityEvent,
     models::{Entity, EntityKey, EntityType},
     permissions::{JointPermissionBuilder, Permission, PermissionApplicator},
@@ -277,6 +277,7 @@ async fn run_before_apply(
     repo.mirror_write = true;
     let mut last_state = Some(observed);
     let mut min_entity_id: u64 = 0;
+    let mut min_chapter_slugs: HashMap<(String, String), String> = HashMap::new();
     if options.skip_oversized {
         // Under `--skip-oversized`, evaluate link-dependent exclusions exclusively
         // against real allocated IDs and real chapter slugs inside the transaction.
@@ -299,6 +300,7 @@ async fn run_before_apply(
             // Restore any pages pruned against the stale snapshot and plan fresh.
             skip.restore_all(&mut index);
             min_entity_id = 0;
+            min_chapter_slugs.clear();
             let (next_tree, problems) =
                 prepare_tree(&mut index, options.id_key, options.skip_oversized, &mut skip);
             if !problems.is_empty() {
@@ -363,8 +365,23 @@ async fn run_before_apply(
             let chapter = repo
                 .lock_entity(&mut tx, EntityKey::new(id, EntityType::Chapter))
                 .await?;
+            let slug_key = (entry.record.identity.clone(), entry.fields.name.clone());
+            let slug = if options.skip_oversized
+                && (entry.action == Action::Create || has(entry, Field::Name))
+                && let Some(prev_slug) = min_chapter_slugs.get(&slug_key)
+                && prev_slug.len() > chapter.slug.len()
+            {
+                // Preserve a rolled-back collision slug so dropping a colliding
+                // chapter on retry cannot shorten a surviving chapter's URL and
+                // break idempotence on the next run.
+                SlugGenerator(&repo)
+                    .preserve_chapter_slug(&mut tx, book_id, id, prev_slug)
+                    .await?
+            } else {
+                chapter.slug
+            };
             ids.insert(entry.entity, id);
-            slugs.insert(entry.entity, chapter.slug);
+            slugs.insert(entry.entity, slug);
         }
         for entry in staging
             .entries
@@ -401,6 +418,17 @@ async fn run_before_apply(
                 }
                 tx.rollback().await?;
                 min_entity_id = min_entity_id.max(attempt_max_id);
+                for entry in staging.entries.iter().filter(|e| e.record.kind == Kind::Chapter) {
+                    if let Some(slug) = slugs.get(&entry.entity) {
+                        let slug_key = (entry.record.identity.clone(), entry.fields.name.clone());
+                        if min_chapter_slugs
+                            .get(&slug_key)
+                            .is_none_or(|existing| slug.len() > existing.len())
+                        {
+                            min_chapter_slugs.insert(slug_key, slug.clone());
+                        }
+                    }
+                }
                 let new_create_paths: BTreeSet<&str> = staging
                     .entries
                     .iter()

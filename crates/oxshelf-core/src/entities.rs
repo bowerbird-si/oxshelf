@@ -106,6 +106,46 @@ impl<'a> SlugGenerator<'a> {
         Err(DomainError::Invalid("could not allocate a unique entity slug"))
     }
 
+    pub(crate) async fn preserve_chapter_slug(
+        &self,
+        db: &mut DbConn,
+        book_id: u64,
+        chapter_id: u64,
+        target_slug: &str,
+    ) -> DomainResult<String> {
+        let table = self.0.table("entities");
+        let null_safe = if db.kind().mysql_family() {
+            "<=>"
+        } else {
+            "IS NOT DISTINCT FROM"
+        };
+        let mut slug = candidate(target_slug, "", 191);
+        for _ in 0..64 {
+            let exists: bool = crate::db::query_scalar(AssertSqlSafe(format!(
+                "SELECT EXISTS(SELECT 1 FROM {table} WHERE type=? AND book_id {null_safe} ? AND LOWER(slug)=LOWER(?) AND deleted_at IS NULL AND id<>?)"
+            )))
+            .bind(EntityType::Chapter.as_str())
+            .bind(Some(book_id))
+            .bind(&slug)
+            .bind(chapter_id)
+            .fetch_one(&mut *db)
+            .await?;
+            if !exists {
+                crate::db::query(AssertSqlSafe(format!(
+                    "UPDATE {table} SET slug=? WHERE id=? AND type=?"
+                )))
+                .bind(&slug)
+                .bind(chapter_id)
+                .bind(EntityType::Chapter.as_str())
+                .execute(&mut *db)
+                .await?;
+                return Ok(slug);
+            }
+            slug = candidate(&slug, &suffix(), 191);
+        }
+        Err(DomainError::Invalid("could not allocate a unique entity slug"))
+    }
+
     pub(crate) async fn user_slug(
         &self,
         db: &mut DbConn,

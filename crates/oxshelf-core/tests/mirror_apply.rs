@@ -1874,3 +1874,72 @@ async fn skip_oversized_keeps_existing_page_when_skipped_new_target_grows_across
     assert_eq!(second.warnings.len(), 1, "{second}");
     Ok(())
 }
+
+#[tokio::test]
+async fn skip_oversized_preserves_idempotence_with_colliding_chapter_slugs() -> Result {
+    const LIMIT: usize = 2 * 1024 * 1024;
+    let pool = DbPool::connect(DbKind::Sqlite, "sqlite::memory:", 1).await?;
+    let prefix = Default::default();
+    schema::migrate_db(&pool, &prefix).await?;
+    let config =
+        OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("APP_URL", "https://wiki.example.test")])?;
+    let repo = Repository::new(pool, prefix).with_auth_options(&config);
+    let actor = repo.user_context(1).await?;
+    let book = repo
+        .create_book(
+            &actor,
+            &ContainerInput {
+                name: "Guide",
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    let folder = tempfile::tempdir()?;
+    fs::create_dir_all(folder.path().join("Chap"))?;
+    fs::create_dir_all(folder.path().join("chap"))?;
+    // `Chap` takes slug `chap`; `chap` collides and gets `chap-XXX`.
+    // Both `Chap/a.md` (linking to `../chap/`) and `edge.md` (linking to `Chap/`)
+    // fit `/books/guide/chapter/chap` exactly and overflow `/books/guide/chapter/chap-XXX`.
+    let short_url = "https://wiki.example.test/books/guide/chapter/chap";
+    let a_link = r#"<p><a href="../chap/">C</a></p>"#;
+    let a_pad = LIMIT - ("<p></p>\n".len() + a_link.len() - "../chap/".len() + short_url.len());
+    fs::write(
+        folder.path().join("Chap/a.md"),
+        format!("{a_link}<p>{}</p>", "a".repeat(a_pad)),
+    )?;
+    fs::write(folder.path().join("chap/b.md"), "# B\n")?;
+    let edge_link = r#"<p><a href="Chap/">C</a></p>"#;
+    let edge_pad = LIMIT - ("<p></p>\n".len() + edge_link.len() - "Chap/".len() + short_url.len());
+    fs::write(
+        folder.path().join("edge.md"),
+        format!("{edge_link}<p>{}</p>", "e".repeat(edge_pad)),
+    )?;
+
+    let skip_opts = Options::default().with_skip_oversized(true);
+    let first = run(&repo, &actor, &book.entity.slug, folder.path(), &skip_opts).await?;
+    assert_eq!(first.chapters.created, 1, "only chap should commit: {first}");
+    assert_eq!(
+        first.pages.created, 2,
+        "chap/b.md and edge.md should commit while Chap/a.md is skipped: {first}"
+    );
+    assert_eq!(first.warnings.len(), 1, "{first}");
+    assert!(
+        matches!(&first.warnings[0], Warning::Oversized(page) if page.path == "Chap/a.md"),
+        "{first}"
+    );
+
+    // Second unchanged run must be 100% idempotent (must not give `chap` the short slug,
+    // let `Chap/a.md` fit, push `Chap` to a suffix, and delete `edge.md`).
+    let second = run(&repo, &actor, &book.entity.slug, folder.path(), &skip_opts).await?;
+    assert!(!second.has_changes(), "second run must be idempotent: {second}");
+    assert_eq!(second.chapters.unchanged, 1, "{second}");
+    assert_eq!(second.pages.unchanged, 2, "{second}");
+    assert_eq!(second.pages.removed, 0, "{second}");
+    assert_eq!(second.warnings.len(), 1, "{second}");
+    assert!(
+        matches!(&second.warnings[0], Warning::Oversized(page) if page.path == "Chap/a.md"),
+        "{second}"
+    );
+    Ok(())
+}
