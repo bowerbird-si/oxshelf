@@ -9,7 +9,7 @@ use crate::{
 };
 
 /// A book's folder mirror claim and its configured front matter identity key.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MirrorRow {
     pub(crate) id: u64,
     pub(crate) book_id: u64,

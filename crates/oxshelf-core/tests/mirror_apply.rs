@@ -1496,5 +1496,79 @@ async fn skip_oversized_removes_earlier_copies_and_keeps_restricted_guard_and_fa
         .await
         .expect_err("unstable HTML must fail even with --skip-oversized");
     assert!(unstable_err.to_string().contains("unstable.md"), "{unstable_err}");
+    fs::remove_file(folder.path().join("unstable.md"))?;
+
+    // Duplicate ID between a valid file and a phase-one oversized file must fail
+    // closed even under `--skip-oversized` (identities checked before rendering).
+    fs::write(
+        folder.path().join("valid-dup.md"),
+        "---\nid: shared-id\n---\n# Valid\n",
+    )?;
+    fs::write(
+        folder.path().join("oversized-dup.md"),
+        format!(
+            "---\nid: shared-id\n---\n# Oversized\n\n<p id=\"d1\">x</p>{}deep{}\n",
+            "<div>".repeat(200),
+            "</div>".repeat(200)
+        ),
+    )?;
+    let dup_err = run(&repo, &actor, &book.entity.slug, folder.path(), &allow_both)
+        .await
+        .expect_err("duplicate ID with oversized file must still fail");
+    let dup_msg = dup_err.to_string();
+    assert!(
+        dup_msg.contains("duplicate Markdown identity")
+            && dup_msg.contains("oversized-dup.md")
+            && dup_msg.contains("valid-dup.md"),
+        "{dup_msg}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn skip_oversized_preserves_idempotence_when_symbolic_url_would_exceed_limit() -> Result {
+    const LIMIT: usize = 2 * 1024 * 1024;
+    let pool = DbPool::connect(DbKind::Sqlite, "sqlite::memory:", 1).await?;
+    let prefix = Default::default();
+    schema::migrate_db(&pool, &prefix).await?;
+    let config =
+        OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("APP_URL", "https://wiki.example.test")])?;
+    let repo = Repository::new(pool, prefix).with_auth_options(&config);
+    let actor = repo.user_context(1).await?;
+    let book = repo
+        .create_book(
+            &actor,
+            &ContainerInput {
+                name: "Manual",
+                ..Default::default()
+            },
+        )
+        .await?;
+    let folder = tempfile::tempdir()?;
+    fs::write(folder.path().join("target.md"), "# Target\n")?;
+    // Link to new page `target.md`:
+    //   href="target.md"                          -> 9 B
+    //   real URL: https://wiki.example.test/link/1     -> 31 B (+22 B)
+    //   symbolic: https://wiki.example.test/link/new-2 -> 35 B (+26 B)
+    // Pad so real URL lands at LIMIT - 2 (fits!) while symbolic `/link/new-2` would be LIMIT + 2.
+    let link = r#"<p><a href="target.md">T</a></p>"#;
+    let pad = LIMIT - (link.len() + "<p></p>".len()) - 24;
+    fs::write(
+        folder.path().join("edge.md"),
+        format!("{link}<p>{}</p>", "x".repeat(pad)),
+    )?;
+
+    let skip_opts = Options::default().with_skip_oversized(true);
+    let first = run(&repo, &actor, &book.entity.slug, folder.path(), &skip_opts).await?;
+    assert_eq!(
+        first.pages.created, 2,
+        "edge.md must fit with real ID on run 1: {first}"
+    );
+    assert!(first.warnings.is_empty(), "{first}");
+
+    let second = run(&repo, &actor, &book.entity.slug, folder.path(), &skip_opts).await?;
+    assert!(!second.has_changes(), "second run must be idempotent: {second}");
+    assert_eq!(second.pages.unchanged, 2);
+    assert_eq!(second.pages.created, 0);
     Ok(())
 }

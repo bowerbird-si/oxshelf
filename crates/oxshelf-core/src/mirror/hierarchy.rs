@@ -399,30 +399,6 @@ fn gather(index: &FolderIndex) -> (BTreeMap<&str, Folder<'_>>, Vec<Problem>) {
     (folders, problems)
 }
 
-fn parse_file(index: &FolderIndex, path: &str, key: &str) -> Result<Item, Problem> {
-    let file = &index.markdown[path];
-    let parsed = front_matter::parse(path, &file.bytes, key)?;
-    let page = render::prepare(path, parsed.body, parsed.title.as_deref())?;
-    Ok(Item {
-        identity: parsed.identity.unwrap_or_else(|| format!("path:{path}")),
-        kind: Kind::Page,
-        source_path: path.into(),
-        source_hash: Some(file.hash),
-        folder: dirname(path).into(),
-        represents_folder: readme(path) && dirname(path).contains('/'),
-        name: page.name.clone(),
-        description: parsed.description.unwrap_or_default(),
-        page: Some(page),
-        tags: parsed.tags,
-        status: parsed.status,
-        front_matter: parsed.extra,
-        unknown_status: parsed.unknown_status,
-        chapter: None,
-        parent: None,
-        priority: 0,
-    })
-}
-
 fn generated(folder: &str, name: String, page: Option<Prepared>) -> Item {
     let (kind, namespace) = if page.is_some() {
         (Kind::Page, "folder")
@@ -551,17 +527,51 @@ impl Builder<'_> {
 
 pub(crate) fn build_partial(index: &FolderIndex, id_key: &str) -> (Tree, Vec<Problem>) {
     let (folders, mut problems) = gather(index);
-    let mut pages = BTreeMap::new();
+    // Validate front matter and duplicate identities across every file before
+    // rendering so a phase-one oversized file sharing an ID cannot disappear
+    // under `--skip-oversized` before duplicate detection runs.
+    let mut parsed_files = Vec::with_capacity(index.markdown.len());
     let mut identities = BTreeMap::<String, &str>::new();
-    for path in index.markdown.keys().map(String::as_str) {
-        match parse_file(index, path, id_key) {
-            Ok(page) => {
-                if let Some(first) = identities.insert(page.identity.clone(), path) {
+    for (path, file) in &index.markdown {
+        let path = path.as_str();
+        match front_matter::parse(path, &file.bytes, id_key) {
+            Ok(parsed) => {
+                let identity = parsed.identity.clone().unwrap_or_else(|| format!("path:{path}"));
+                if let Some(first) = identities.insert(identity.clone(), path) {
                     problems.push(Problem::DuplicateId(first.into(), path.into()));
                 }
-                pages.insert(path, page);
+                parsed_files.push((path, file.hash, parsed, identity));
             }
-            Err(error) => problems.push(error),
+            Err(error) => problems.push(error.into()),
+        }
+    }
+    let mut pages = BTreeMap::new();
+    for (path, hash, parsed, identity) in parsed_files {
+        match render::prepare(path, parsed.body, parsed.title.as_deref()) {
+            Ok(page) => {
+                pages.insert(
+                    path,
+                    Item {
+                        identity,
+                        kind: Kind::Page,
+                        source_path: path.into(),
+                        source_hash: Some(hash),
+                        folder: dirname(path).into(),
+                        represents_folder: readme(path) && dirname(path).contains('/'),
+                        name: page.name.clone(),
+                        description: parsed.description.unwrap_or_default(),
+                        page: Some(page),
+                        tags: parsed.tags,
+                        status: parsed.status,
+                        front_matter: parsed.extra,
+                        unknown_status: parsed.unknown_status,
+                        chapter: None,
+                        parent: None,
+                        priority: 0,
+                    },
+                );
+            }
+            Err(error) => problems.push(error.into()),
         }
     }
     let mut generated_items = BTreeMap::new();

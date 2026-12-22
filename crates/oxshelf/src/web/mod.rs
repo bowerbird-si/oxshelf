@@ -1455,12 +1455,24 @@ async fn dynamic(
         }
         ParsedBody::default()
     } else if changing {
+        let page_content = matches!(
+            segments.as_slice(),
+            ["books", _, "create-page" | "create-guest-page"]
+                | ["books", _, "chapter", _, "create-page" | "create-guest-page"]
+                | ["books", _, "draft", _]
+                | ["books", _, "page", _]
+                | ["ajax", "page", _]
+                | ["ajax", "page", _, "save-draft"]
+        );
         match input::parse_body(
             &parts.headers,
             body,
             app.config.file_upload_limit_bytes(),
             &app.upload_limiter,
-            parts.method == Method::POST && path.trim_end_matches('/') == "/images/drawio",
+            input::BodyOptions {
+                drawio: parts.method == Method::POST && path.trim_end_matches('/') == "/images/drawio",
+                page_content,
+            },
         )
         .await
         {

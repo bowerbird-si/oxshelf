@@ -100,7 +100,7 @@ See [Migrating from PHP](docs/migrating-from-php.md) for the full comparison tab
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-787 tests · 35 PHP fixtures · 19 fuzz targets (counted by `kit readme`)
+790 tests · 35 PHP fixtures · 19 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->

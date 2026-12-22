@@ -377,12 +377,16 @@ async fn dispatch(
         parts.method,
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
     ) {
+        let segments: Vec<_> = path.trim_matches('/').split('/').collect();
         input::parse_body(
             &parts.headers,
             body,
             app.config.file_upload_limit_bytes(),
             &app.upload_limiter,
-            false,
+            input::BodyOptions {
+                drawio: false,
+                page_content: matches!(segments.as_slice(), ["api", "pages"] | ["api", "pages", _]),
+            },
         )
         .await?
     } else {

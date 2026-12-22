@@ -191,11 +191,11 @@ fn renders_a_markdown_table_only_within_the_sanitizer_limit() -> Result<(), Box<
             &mut LinkReport::default(),
         )
     };
-    let html = render(100)?;
+    let html = render(300)?;
     let doc = dom_query::Document::fragment(html.as_str());
-    assert_eq!(doc.select("tbody > tr").length(), 100);
-    assert_eq!(doc.select("td > a[href]").length(), 1_000);
-    assert_eq!(doc.select("td > code").length(), 1_000);
-    assert!(matches!(render(300), Err(RenderError::TooLarge { path, .. }) if path == "inventory.md"));
+    assert_eq!(doc.select("tbody > tr").length(), 300);
+    assert_eq!(doc.select("td > a[href]").length(), 3_000);
+    assert_eq!(doc.select("td > code").length(), 3_000);
+    assert!(matches!(render(2_200), Err(RenderError::TooLarge { path, .. }) if path == "inventory.md"));
     Ok(())
 }

@@ -4494,6 +4494,43 @@ async fn large_pages_enforce_write_view_and_html_export_limits_with_rest_fallbac
             "{name} export"
         );
     }
+    // Verify a 1.5 MiB HTML page (above the old 1 MiB cap, within the 2 MiB budget)
+    // can be written end-to-end through the REST API and read back across REST, web, and HTML export.
+    let large_rest_html = format!("<p>{}</p>", "r".repeat(1_500_000));
+    let created = wiki
+        .client
+        .post(format!("{}/api/pages", wiki.base))
+        .header("authorization", &token)
+        .json(&json!({
+            "book_id": wiki.book.key.id,
+            "name": "Large REST page",
+            "html": &large_rest_html,
+        }))
+        .send()
+        .await?;
+    assert_eq!(created.status(), StatusCode::OK, "POST /api/pages 1.5 MiB");
+    let created_json: Value = created.json().await?;
+    assert_eq!(created_json["html"].as_str(), Some(large_rest_html.as_str()));
+    let created_id = created_json["id"].as_u64().ok_or("missing created page id")?;
+    let created_page = wiki
+        .repo
+        .page(created_id)
+        .await?
+        .ok_or("missing created REST page")?;
+    let web_resp = wiki
+        .request(Method::GET, &wiki.path(&created_page), None, Some(SESSION), false)
+        .await?;
+    assert_eq!(web_resp.status(), StatusCode::OK, "web view 1.5 MiB");
+    let export_resp = wiki
+        .request(
+            Method::GET,
+            &format!("{}/export/html", wiki.path(&created_page)),
+            None,
+            Some(SESSION),
+            false,
+        )
+        .await?;
+    assert_eq!(export_resp.status(), StatusCode::OK, "HTML export 1.5 MiB");
     Ok(())
 }
 
@@ -6405,7 +6442,7 @@ async fn markdown_mirror_rejects_an_oversized_table_then_exports_a_smaller_table
     let data: Value = response.json().await?;
     assert_eq!(data["markdown"], "");
     let html = data["html"].as_str().ok_or("missing HTML")?;
-    assert_eq!(html.matches("<code>Stock marker</code>").count(), 1_000);
+    assert_eq!(html.matches("<code>Stock marker</code>").count(), 3_000);
     for format in ["html", "markdown"] {
         let response = wiki
             .request(
@@ -6419,7 +6456,7 @@ async fn markdown_mirror_rejects_an_oversized_table_then_exports_a_smaller_table
         assert_eq!(response.status(), StatusCode::OK, "{format} export");
         assert_eq!(
             response.text().await?.matches("Stock marker").count(),
-            1_000,
+            3_000,
             "{format} export"
         );
     }
