@@ -23,8 +23,8 @@ pub use wiki_fragment::restore_initial_line_feeds;
 /// Extra constraints when allocating a unique entity slug inside a transaction.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SlugOptions<'a> {
-    /// Entity IDs that will be deleted before commit and therefore do not hold slugs.
-    pub(crate) ignored_ids: &'a [u64],
+    /// Entity IDs that will be deleted or renamed before commit and therefore do not hold slugs.
+    pub(crate) ignored_ids: Option<&'a HashSet<u64>>,
     /// Minimum rolled-back slug length to preserve across mirror retries.
     pub(crate) min_slug: Option<&'a str>,
 }
@@ -130,12 +130,12 @@ impl<'a> SlugGenerator<'a> {
         book: Option<u64>,
         base: &str,
         except: Option<u64>,
-        ignored_ids: &[u64],
+        ignored_ids: Option<&HashSet<u64>>,
     ) -> DomainResult<String> {
         let table = self.0.table("entities");
         let mut slug = candidate(base, "", 191);
         for _ in 0..64 {
-            let mut q = QueryBuilder::new(format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE type="));
+            let mut q = QueryBuilder::new(format!("SELECT id FROM {table} WHERE type="));
             q.push_bind(kind.as_str());
             if let Some(book_id) = book {
                 q.push(" AND book_id=").push_bind(book_id);
@@ -145,14 +145,15 @@ impl<'a> SlugGenerator<'a> {
             q.push(" AND LOWER(slug)=LOWER(")
                 .push_bind(&slug)
                 .push(") AND deleted_at IS NULL");
-            if let Some(id) = except {
-                q.push(" AND id<>").push_bind(id);
-            }
-            for &id in ignored_ids {
-                q.push(" AND id<>").push_bind(id);
-            }
-            q.push(")");
-            let exists: bool = q.build_query_scalar().fetch_one(&mut *db).await?;
+            // Filter ignored IDs in Rust so large mirror removal batches never
+            // hit SQLite's expression-tree depth or bind-variable limits.
+            let matches: Vec<i64> = q.build_query_scalar().fetch_all(&mut *db).await?;
+            let exists = matches.into_iter().any(|row_id| {
+                let Ok(row_id) = u64::try_from(row_id) else {
+                    return true;
+                };
+                except != Some(row_id) && !ignored_ids.is_some_and(|ids| ids.contains(&row_id))
+            });
             if !exists {
                 return Ok(slug);
             }
@@ -3588,6 +3589,54 @@ mod tests {
         assert!(html.contains("<h2 id=\"outline\">Outline</h2>"));
         assert!(html.contains("<td>Cell</td>"));
         assert!(!html.contains("javascript:"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn entity_slug_with_options_handles_over_one_thousand_ignored_ids_on_sqlite()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = crate::db::DbPool::connect(crate::db::DbKind::Sqlite, "sqlite::memory:", 1).await?;
+        let prefix = crate::schema::TablePrefix::default();
+        crate::schema::migrate_db(&pool, &prefix).await?;
+        let repo = Repository::new(pool, prefix);
+        let actor = repo.user_context(1).await?;
+        let book = repo
+            .create_book(
+                &actor,
+                &ContainerInput {
+                    name: "Guide",
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let chapter = repo
+            .create_chapter(
+                &actor,
+                book.entity.key.id,
+                &ContainerInput {
+                    name: "Chap",
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let mut ignored: HashSet<u64> = (10_000..11_200).collect();
+        ignored.insert(chapter.entity.key.id);
+        let mut tx = repo.begin_domain().await?;
+        let slug = SlugGenerator(&repo)
+            .entity_slug_with_options(
+                &mut tx,
+                EntityType::Chapter,
+                Some(book.entity.key.id),
+                "chap",
+                None,
+                SlugOptions {
+                    ignored_ids: Some(&ignored),
+                    min_slug: None,
+                },
+            )
+            .await?;
+        assert_eq!(slug, "chap");
+        tx.rollback().await?;
         Ok(())
     }
 }

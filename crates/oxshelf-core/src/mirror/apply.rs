@@ -1,7 +1,7 @@
 //! Plans a folder mirror and applies it under the shared domain lock.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
 };
 
@@ -21,7 +21,7 @@ use crate::{
     activity::ActivityEvent,
     auth::UserContext,
     db::{DbConn, query_as, query_scalar},
-    entities::{ContainerPatch, ContainerWrite, SlugOptions},
+    entities::{ContainerPatch, ContainerWrite, SlugGenerator, SlugOptions},
     hooks::EntityEvent,
     models::{Entity, EntityKey, EntityType},
     permissions::{JointPermissionBuilder, Permission, PermissionApplicator},
@@ -354,28 +354,63 @@ async fn run_before_apply(
             Some(claim) => claim.id,
             None => store::insert_mirror(&mut tx, &repo.prefix, book_id, options.id_key).await?,
         };
-        let removing_chapter_ids: Vec<u64> = staging
+        let pre_stage_slugs = slugs.clone();
+        let mut ignored_chapter_ids: HashSet<u64> = staging
             .removals
             .iter()
             .filter(|row| row.kind == Kind::Chapter)
             .map(|row| row.id)
             .collect();
+        let mut renaming_chapters: Vec<&Entry> = Vec::new();
+        let mut other_existing_chapters: Vec<&Entry> = Vec::new();
+        let mut created_chapters: Vec<&Entry> = Vec::new();
+        for entry in staging.entries.iter().filter(|e| e.record.kind == Kind::Chapter) {
+            if entry.action == Action::Create {
+                created_chapters.push(entry);
+            } else if has(entry, Field::Name) {
+                if let EntityId::Existing(id) = entry.entity {
+                    ignored_chapter_ids.insert(id);
+                }
+                renaming_chapters.push(entry);
+            } else {
+                other_existing_chapters.push(entry);
+            }
+        }
+        // Order renames so chapters releasing a slug targeted by another rename run
+        // first, while `ignored_chapter_ids` lets any true swap cycles still allocate
+        // against the final chapter namespace without colliding on stale slugs.
+        let mut ordered_renaming = Vec::with_capacity(renaming_chapters.len());
+        let mut remaining = renaming_chapters;
+        while !remaining.is_empty() {
+            let held_slugs: HashSet<String> = remaining
+                .iter()
+                .filter_map(|e| pre_stage_slugs.get(&e.entity).map(|s| s.to_ascii_lowercase()))
+                .collect();
+            let mut progressed = false;
+            let mut next_remaining = Vec::new();
+            for entry in remaining {
+                let target = SlugGenerator::slugify(&entry.fields.name).to_ascii_lowercase();
+                let own = pre_stage_slugs.get(&entry.entity).map(|s| s.to_ascii_lowercase());
+                if !held_slugs.contains(&target) || own.as_deref() == Some(target.as_str()) {
+                    ordered_renaming.push(entry);
+                    progressed = true;
+                } else {
+                    next_remaining.push(entry);
+                }
+            }
+            if !progressed {
+                ordered_renaming.extend(next_remaining);
+                break;
+            }
+            remaining = next_remaining;
+        }
         let mut ids = HashMap::new();
         let mut activities = Vec::new();
         let mut attempt_max_id: u64 = 0;
-        // Stage existing chapters before newly created chapters so renames free
-        // old slugs before new chapters allocate slugs, and ignore chapters
-        // scheduled for removal in this same transaction.
-        let chapter_entries = staging
-            .entries
-            .iter()
-            .filter(|e| e.record.kind == Kind::Chapter && e.action != Action::Create)
-            .chain(
-                staging
-                    .entries
-                    .iter()
-                    .filter(|e| e.record.kind == Kind::Chapter && e.action == Action::Create),
-            );
+        let chapter_entries = ordered_renaming
+            .into_iter()
+            .chain(other_existing_chapters)
+            .chain(created_chapters);
         for entry in chapter_entries {
             let slug_key = (entry.record.identity.clone(), entry.fields.name.clone());
             let min_slug = options
@@ -383,7 +418,7 @@ async fn run_before_apply(
                 .then(|| min_chapter_slugs.get(&slug_key).map(String::as_str))
                 .flatten();
             let slug_options = SlugOptions {
-                ignored_ids: &removing_chapter_ids,
+                ignored_ids: Some(&ignored_chapter_ids),
                 min_slug,
             };
             let id = stage_chapter(
@@ -396,6 +431,11 @@ async fn run_before_apply(
                 &mut activities,
             )
             .await?;
+            if let EntityId::Existing(existing_id) = entry.entity {
+                // Once staged, this chapter's final slug must be visible to
+                // subsequent chapters in the same run.
+                ignored_chapter_ids.remove(&existing_id);
+            }
             if entry.action == Action::Create {
                 attempt_max_id = attempt_max_id.max(id);
             }
@@ -626,6 +666,81 @@ async fn run_before_apply(
                 _ => {}
             }
         }
+        // When a removed or renamed chapter's slug is reused by a different live
+        // chapter in this run, clear any stale mirrored-page reference edges to the
+        // old chapter before emitting refresh events so `ReferenceUpdater` binds
+        // those pages (even ones whose rendered HTML did not change) to the live target.
+        let mut live_by_lower_slug: HashMap<String, u64> = HashMap::new();
+        for entry in final_plan
+            .entries
+            .iter()
+            .filter(|e| e.record.kind == Kind::Chapter)
+        {
+            if let Some(slug) = slugs.get(&entry.entity)
+                && let Ok(new_id) = resolve(entry.entity, &ids)
+            {
+                live_by_lower_slug.insert(slug.to_ascii_lowercase(), new_id);
+            }
+        }
+        let rebound_old_chapters: Vec<u64> = pre_stage_slugs
+            .iter()
+            .filter_map(|(entity, old_slug)| {
+                let EntityId::Existing(old_id) = *entity else {
+                    return None;
+                };
+                let new_id = live_by_lower_slug.get(&old_slug.to_ascii_lowercase())?;
+                (*new_id != old_id).then_some(old_id)
+            })
+            .collect();
+        let mut rebind_refresh: Vec<EntityKey> = Vec::new();
+        if !rebound_old_chapters.is_empty() {
+            let refs_table = repo.table("references");
+            let mirrored_page_ids: HashSet<u64> = final_plan
+                .entries
+                .iter()
+                .filter(|e| e.record.kind == Kind::Page)
+                .filter_map(|e| resolve(e.entity, &ids).ok())
+                .collect();
+            let mut will_emit_refresh: HashSet<EntityKey> = HashSet::new();
+            for (entry, before) in &events {
+                if entry.action == Action::Create || has(entry, Field::Name) || has(entry, Field::Html) {
+                    will_emit_refresh.insert(before.key);
+                }
+            }
+            let mut scheduled: HashSet<EntityKey> = HashSet::new();
+            for old_id in rebound_old_chapters {
+                let sources: Vec<i64> = crate::db::query_scalar(AssertSqlSafe(format!(
+                    "SELECT DISTINCT from_id FROM {refs_table} WHERE from_type=? AND to_type=? AND to_id=?"
+                )))
+                .bind(EntityType::Page.as_str())
+                .bind(EntityType::Chapter.as_str())
+                .bind(old_id)
+                .fetch_all(&mut *tx)
+                .await?;
+                for from_id in sources {
+                    let Ok(page_id) = u64::try_from(from_id) else {
+                        continue;
+                    };
+                    if !mirrored_page_ids.contains(&page_id) {
+                        continue;
+                    }
+                    let deleted = crate::db::query(AssertSqlSafe(format!(
+                        "DELETE FROM {refs_table} WHERE from_id=? AND from_type=? AND to_id=? AND to_type=?"
+                    )))
+                    .bind(page_id)
+                    .bind(EntityType::Page.as_str())
+                    .bind(old_id)
+                    .bind(EntityType::Chapter.as_str())
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+                    let page_key = EntityKey::new(page_id, EntityType::Page);
+                    if deleted > 0 && !will_emit_refresh.contains(&page_key) && scheduled.insert(page_key) {
+                        rebind_refresh.push(page_key);
+                    }
+                }
+            }
+        }
         for (entry, before) in &events {
             if entry.action == Action::Create {
                 repo.emit_entity_event(&mut tx, EntityEvent::Published(before.key))
@@ -640,6 +755,11 @@ async fn run_before_apply(
                         .await?;
                 }
             }
+        }
+        for page_key in rebind_refresh {
+            let current_row = repo.lock_entity(&mut tx, page_key).await?;
+            repo.emit_entity_event(&mut tx, EntityEvent::Updated(&current_row))
+                .await?;
         }
         repo.commit_with_activities(tx, activities.iter()).await?;
         let mut report = final_plan.report;

@@ -2120,3 +2120,169 @@ async fn skip_oversized_rewrites_external_links_to_preserved_renamed_chapter_slu
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn skip_oversized_preserves_idempotence_on_out_of_order_chapter_renames() -> Result {
+    const LIMIT: usize = 2 * 1024 * 1024;
+    let pool = DbPool::connect(DbKind::Sqlite, "sqlite::memory:", 1).await?;
+    let prefix = Default::default();
+    schema::migrate_db(&pool, &prefix).await?;
+    let config =
+        OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("APP_URL", "https://wiki.example.test")])?;
+    let repo = Repository::new(pool, prefix)
+        .with_auth_options(&config)
+        .with_domain_hook(ReferenceUpdater::from_config(&config));
+    let actor = repo.user_context(1).await?;
+    let book = repo
+        .create_book(
+            &actor,
+            &ContainerInput {
+                name: "Guide",
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    // Seed two existing chapters: `Chap` (slug `chap`) and `origin` (slug `origin`),
+    // each identified by an explicit page ID so folder rename keeps the chapter ID.
+    let initial = tempfile::tempdir()?;
+    fs::create_dir_all(initial.path().join("Chap"))?;
+    fs::write(initial.path().join("Chap/a.md"), "---\nid: chap-a\n---\n# A\n")?;
+    fs::create_dir_all(initial.path().join("origin"))?;
+    fs::write(
+        initial.path().join("origin/self.md"),
+        "---\nid: origin-self\n---\n# Self\n",
+    )?;
+    let skip_opts = Options::default().with_skip_oversized(true);
+    run(&repo, &actor, &book.entity.slug, initial.path(), &skip_opts).await?;
+
+    // Rename `origin` -> `chap` (which sorts BEFORE `z`!) and `Chap` -> `z`.
+    // Pad `chap/self.md` (linking to `../chap/`) to fit `/books/guide/chapter/chap`
+    // exactly and overflow any suffixed slug. `Chap -> z` must release `chap` before
+    // `origin -> chap` allocates its slug so `chap/self.md` fits on Run 1.
+    let next = tempfile::tempdir()?;
+    fs::create_dir_all(next.path().join("z"))?;
+    fs::write(next.path().join("z/a.md"), "---\nid: chap-a\n---\n# A\n")?;
+    fs::create_dir_all(next.path().join("chap"))?;
+    let short_url = "https://wiki.example.test/books/guide/chapter/chap";
+    let front_matter = "---\nid: origin-self\n---\n";
+    let link = r#"<p><a href="../chap/">Self</a></p>"#;
+    let pad = LIMIT - ("<p></p>\n".len() + link.len() - "../chap/".len() + short_url.len());
+    fs::write(
+        next.path().join("chap/self.md"),
+        format!("{front_matter}{link}<p>{}</p>", "s".repeat(pad)),
+    )?;
+
+    let first = run(&repo, &actor, &book.entity.slug, next.path(), &skip_opts).await?;
+    assert_eq!(first.chapters.removed, 0, "{first}");
+    assert_eq!(first.pages.removed, 0, "{first}");
+    assert!(
+        first.warnings.is_empty(),
+        "chap/self.md must fit short slug on run 1: {first}"
+    );
+
+    let chapters = repo.list_visible_entities(&actor, EntityType::Chapter).await?;
+    let mut slugs: Vec<_> = chapters
+        .iter()
+        .map(|c| (c.name.as_str(), c.slug.as_str()))
+        .collect();
+    slugs.sort();
+    assert_eq!(slugs, vec![("chap", "chap"), ("z", "z")]);
+
+    let second = run(&repo, &actor, &book.entity.slug, next.path(), &skip_opts).await?;
+    assert!(!second.has_changes(), "second run must be idempotent: {second}");
+    assert!(second.warnings.is_empty(), "{second}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn mirror_rebinds_unchanged_html_reference_edges_when_chapter_slug_is_reused() -> Result {
+    let pool = DbPool::connect(DbKind::Sqlite, "sqlite::memory:", 1).await?;
+    let prefix = Default::default();
+    schema::migrate_db(&pool, &prefix).await?;
+    let config =
+        OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("APP_URL", "https://wiki.example.test")])?;
+    let repo = Repository::new(pool.clone(), prefix.clone())
+        .with_auth_options(&config)
+        .with_domain_hook(ReferenceUpdater::from_config(&config));
+    let actor = repo.user_context(1).await?;
+    let book = repo
+        .create_book(
+            &actor,
+            &ContainerInput {
+                name: "Guide",
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    let initial = tempfile::tempdir()?;
+    fs::create_dir_all(initial.path().join("Chap"))?;
+    fs::write(initial.path().join("Chap/old.md"), "# Old\n")?;
+    fs::write(initial.path().join("guide.md"), "[Chapter](Chap/)\n")?;
+    let opts = Options::default();
+    run(&repo, &actor, &book.entity.slug, initial.path(), &opts).await?;
+
+    let old_chapter = repo
+        .list_visible_entities(&actor, EntityType::Chapter)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or("missing old chapter")?;
+    let guide_page = repo
+        .list_visible_entities(&actor, EntityType::Page)
+        .await?
+        .into_iter()
+        .find(|p| p.name == "guide")
+        .ok_or("missing guide page")?;
+    let initial_incoming = ReferenceStore::new(&repo)
+        .incoming(&actor, old_chapter.key)
+        .await?;
+    assert_eq!(initial_incoming.len(), 1);
+    assert_eq!(initial_incoming[0].0.key, guide_page.key);
+
+    // Replace `Chap/old.md` with `chap/new.md` (reusing slug `chap`) and switch
+    // `guide.md` from `Chap/` to `chap/`, which renders byte-identical HTML.
+    let next = tempfile::tempdir()?;
+    fs::create_dir_all(next.path().join("chap"))?;
+    fs::write(next.path().join("chap/new.md"), "# New\n")?;
+    fs::write(next.path().join("guide.md"), "[Chapter](chap/)\n")?;
+    run(&repo, &actor, &book.entity.slug, next.path(), &opts).await?;
+
+    let new_chapter = repo
+        .list_visible_entities(&actor, EntityType::Chapter)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or("missing replacement chapter")?;
+    assert_ne!(new_chapter.key.id, old_chapter.key.id);
+    assert_eq!(new_chapter.slug, "chap");
+
+    let new_incoming = ReferenceStore::new(&repo)
+        .incoming(&actor, new_chapter.key)
+        .await?;
+    assert_eq!(
+        new_incoming.len(),
+        1,
+        "replacement chapter must receive guide.md backlink"
+    );
+    assert_eq!(new_incoming[0].0.key, guide_page.key);
+
+    let refs_table = prefix.quoted_table(DbKind::Sqlite, "references");
+    let mut conn = pool.acquire().await?;
+    let stale_edges: i64 = conn
+        .fetch_optional(
+            Sql::new(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM {refs_table} WHERE to_type='chapter' AND to_id=?"
+            )))
+            .bind(i64::try_from(old_chapter.key.id)?),
+        )
+        .await?
+        .ok_or("missing reference count row")?
+        .integer(0)?;
+    assert_eq!(
+        stale_edges, 0,
+        "trashed chapter must not retain stale guide.md backlink"
+    );
+    Ok(())
+}
