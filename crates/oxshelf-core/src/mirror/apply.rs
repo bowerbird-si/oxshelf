@@ -21,7 +21,7 @@ use crate::{
     activity::ActivityEvent,
     auth::UserContext,
     db::{DbConn, query_as, query_scalar},
-    entities::{ContainerPatch, ContainerWrite, SlugGenerator},
+    entities::{ContainerPatch, ContainerWrite, SlugOptions},
     hooks::EntityEvent,
     models::{Entity, EntityKey, EntityType},
     permissions::{JointPermissionBuilder, Permission, PermissionApplicator},
@@ -354,34 +354,56 @@ async fn run_before_apply(
             Some(claim) => claim.id,
             None => store::insert_mirror(&mut tx, &repo.prefix, book_id, options.id_key).await?,
         };
+        let removing_chapter_ids: Vec<u64> = staging
+            .removals
+            .iter()
+            .filter(|row| row.kind == Kind::Chapter)
+            .map(|row| row.id)
+            .collect();
         let mut ids = HashMap::new();
         let mut activities = Vec::new();
         let mut attempt_max_id: u64 = 0;
-        for entry in staging.entries.iter().filter(|e| e.record.kind == Kind::Chapter) {
-            let id = stage_chapter(&repo, &mut tx, &actor, book_id, entry, &mut activities).await?;
+        // Stage existing chapters before newly created chapters so renames free
+        // old slugs before new chapters allocate slugs, and ignore chapters
+        // scheduled for removal in this same transaction.
+        let chapter_entries = staging
+            .entries
+            .iter()
+            .filter(|e| e.record.kind == Kind::Chapter && e.action != Action::Create)
+            .chain(
+                staging
+                    .entries
+                    .iter()
+                    .filter(|e| e.record.kind == Kind::Chapter && e.action == Action::Create),
+            );
+        for entry in chapter_entries {
+            let slug_key = (entry.record.identity.clone(), entry.fields.name.clone());
+            let min_slug = options
+                .skip_oversized
+                .then(|| min_chapter_slugs.get(&slug_key).map(String::as_str))
+                .flatten();
+            let slug_options = SlugOptions {
+                ignored_ids: &removing_chapter_ids,
+                min_slug,
+            };
+            let id = stage_chapter(
+                &repo,
+                &mut tx,
+                &actor,
+                book_id,
+                entry,
+                slug_options,
+                &mut activities,
+            )
+            .await?;
             if entry.action == Action::Create {
                 attempt_max_id = attempt_max_id.max(id);
             }
             let chapter = repo
                 .lock_entity(&mut tx, EntityKey::new(id, EntityType::Chapter))
                 .await?;
-            let slug_key = (entry.record.identity.clone(), entry.fields.name.clone());
-            let slug = if options.skip_oversized
-                && (entry.action == Action::Create || has(entry, Field::Name))
-                && let Some(prev_slug) = min_chapter_slugs.get(&slug_key)
-                && prev_slug.len() > chapter.slug.len()
-            {
-                // Preserve a rolled-back collision slug so dropping a colliding
-                // chapter on retry cannot shorten a surviving chapter's URL and
-                // break idempotence on the next run.
-                SlugGenerator(&repo)
-                    .preserve_chapter_slug(&mut tx, book_id, id, prev_slug)
-                    .await?
-            } else {
-                chapter.slug
-            };
             ids.insert(entry.entity, id);
-            slugs.insert(entry.entity, slug);
+            slugs.insert(entry.entity, chapter.slug);
         }
         for entry in staging
             .entries
@@ -1077,6 +1099,7 @@ async fn stage_chapter(
     actor: &UserContext,
     book: u64,
     entry: &Entry,
+    slug_options: SlugOptions<'_>,
     activities: &mut Vec<ActivityEvent>,
 ) -> DomainResult<u64> {
     let description = has(entry, Field::Description).then_some(entry.fields.description.as_str());
@@ -1096,13 +1119,14 @@ async fn stage_chapter(
         let key = EntityKey::new(id, EntityType::Chapter);
         if patch.name.is_some() || description.is_some() {
             let (_, edits) = repo
-                .update_container_on(
+                .update_container_on_with_slug_options(
                     db,
                     actor,
                     key,
                     ContainerWrite::Api(&patch),
                     None,
                     (None, priority),
+                    slug_options,
                 )
                 .await?;
             activities.extend(edits);
@@ -1119,13 +1143,14 @@ async fn stage_chapter(
         Ok(id)
     } else {
         let (id, activity) = repo
-            .create_container_on(
+            .create_container_on_with_slug_options(
                 db,
                 actor,
                 EntityType::Chapter,
                 Some(book),
                 ContainerWrite::Api(&patch),
                 (None, priority),
+                slug_options,
             )
             .await?;
         activities.push(activity);

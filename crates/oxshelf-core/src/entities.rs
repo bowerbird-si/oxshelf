@@ -20,6 +20,15 @@ mod wiki_fragment;
 
 pub use wiki_fragment::restore_initial_line_feeds;
 
+/// Extra constraints when allocating a unique entity slug inside a transaction.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SlugOptions<'a> {
+    /// Entity IDs that will be deleted before commit and therefore do not hold slugs.
+    pub(crate) ignored_ids: &'a [u64],
+    /// Minimum rolled-back slug length to preserve across mirror retries.
+    pub(crate) min_slug: Option<&'a str>,
+}
+
 /// Generates scoped URL slugs.
 pub struct SlugGenerator<'a>(pub(crate) &'a Repository);
 
@@ -82,63 +91,69 @@ impl<'a> SlugGenerator<'a> {
         name: &str,
         except: Option<u64>,
     ) -> DomainResult<String> {
-        let table = self.0.table("entities");
+        self.entity_slug_with_options(db, kind, book_id, name, except, SlugOptions::default())
+            .await
+    }
+
+    pub(crate) async fn entity_slug_with_options(
+        &self,
+        db: &mut DbConn,
+        kind: EntityType,
+        book_id: Option<u64>,
+        name: &str,
+        except: Option<u64>,
+        options: SlugOptions<'_>,
+    ) -> DomainResult<String> {
         let base = Self::slugify(name);
         let book = if matches!(kind, EntityType::Page | EntityType::Chapter) {
             book_id
         } else {
             None
         };
-        let mut slug = candidate(&base, "", 191);
-        let null_safe = if db.kind().mysql_family() {
-            "<=>"
-        } else {
-            "IS NOT DISTINCT FROM"
-        };
-        for _ in 0..64 {
-            let exists: bool = crate::db::query_scalar(AssertSqlSafe(format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE type=? AND book_id {null_safe} ? AND LOWER(slug)=LOWER(?) AND deleted_at IS NULL AND (? IS NULL OR id<>?))")))
-                .bind(kind.as_str()).bind(book).bind(&slug).bind(except).bind(except).fetch_one(&mut *db).await?;
-            if !exists {
-                return Ok(slug);
-            }
-            slug = candidate(&slug, &suffix(), 191);
+        let natural = self
+            .unique_entity_slug(db, kind, book, &base, except, options.ignored_ids)
+            .await?;
+        if let Some(min_slug) = options.min_slug
+            && min_slug.len() > natural.len()
+        {
+            return self
+                .unique_entity_slug(db, kind, book, min_slug, except, options.ignored_ids)
+                .await;
         }
-        Err(DomainError::Invalid("could not allocate a unique entity slug"))
+        Ok(natural)
     }
 
-    pub(crate) async fn preserve_chapter_slug(
+    async fn unique_entity_slug(
         &self,
         db: &mut DbConn,
-        book_id: u64,
-        chapter_id: u64,
-        target_slug: &str,
+        kind: EntityType,
+        book: Option<u64>,
+        base: &str,
+        except: Option<u64>,
+        ignored_ids: &[u64],
     ) -> DomainResult<String> {
         let table = self.0.table("entities");
-        let null_safe = if db.kind().mysql_family() {
-            "<=>"
-        } else {
-            "IS NOT DISTINCT FROM"
-        };
-        let mut slug = candidate(target_slug, "", 191);
+        let mut slug = candidate(base, "", 191);
         for _ in 0..64 {
-            let exists: bool = crate::db::query_scalar(AssertSqlSafe(format!(
-                "SELECT EXISTS(SELECT 1 FROM {table} WHERE type=? AND book_id {null_safe} ? AND LOWER(slug)=LOWER(?) AND deleted_at IS NULL AND id<>?)"
-            )))
-            .bind(EntityType::Chapter.as_str())
-            .bind(Some(book_id))
-            .bind(&slug)
-            .bind(chapter_id)
-            .fetch_one(&mut *db)
-            .await?;
+            let mut q = QueryBuilder::new(format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE type="));
+            q.push_bind(kind.as_str());
+            if let Some(book_id) = book {
+                q.push(" AND book_id=").push_bind(book_id);
+            } else {
+                q.push(" AND book_id IS NULL");
+            }
+            q.push(" AND LOWER(slug)=LOWER(")
+                .push_bind(&slug)
+                .push(") AND deleted_at IS NULL");
+            if let Some(id) = except {
+                q.push(" AND id<>").push_bind(id);
+            }
+            for &id in ignored_ids {
+                q.push(" AND id<>").push_bind(id);
+            }
+            q.push(")");
+            let exists: bool = q.build_query_scalar().fetch_one(&mut *db).await?;
             if !exists {
-                crate::db::query(AssertSqlSafe(format!(
-                    "UPDATE {table} SET slug=? WHERE id=? AND type=?"
-                )))
-                .bind(&slug)
-                .bind(chapter_id)
-                .bind(EntityType::Chapter.as_str())
-                .execute(&mut *db)
-                .await?;
                 return Ok(slug);
             }
             slug = candidate(&slug, &suffix(), 191);
@@ -1478,6 +1493,29 @@ impl Repository {
         input: ContainerWrite<'_>,
         (books, priority): (Option<&[u64]>, Option<u32>),
     ) -> DomainResult<(u64, ActivityEvent)> {
+        self.create_container_on_with_slug_options(
+            db,
+            actor,
+            kind,
+            book,
+            input,
+            (books, priority),
+            SlugOptions::default(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn create_container_on_with_slug_options(
+        &self,
+        db: &mut DbConn,
+        actor: &UserContext,
+        kind: EntityType,
+        book: Option<u64>,
+        input: ContainerWrite<'_>,
+        (books, priority): (Option<&[u64]>, Option<u32>),
+        slug_options: SlugOptions<'_>,
+    ) -> DomainResult<(u64, ActivityEvent)> {
         match (kind, book) {
             (EntityType::Shelf, _) => actor.require(Permission::BookshelfCreateAll)?,
             (EntityType::Book, _) => actor.require(Permission::BookCreateAll)?,
@@ -1490,8 +1528,15 @@ impl Repository {
             }
             _ => return Err(DomainError::Invalid("invalid container parent")),
         }
-        self.insert_container_on(db, actor, (kind, book), input, (books, priority))
-            .await
+        self.insert_container_on_with_slug_options(
+            db,
+            actor,
+            (kind, book),
+            input,
+            (books, priority),
+            slug_options,
+        )
+        .await
     }
 
     // The portable import runner has already checked the complete permission matrix
@@ -1504,6 +1549,26 @@ impl Repository {
         (kind, book): (EntityType, Option<u64>),
         input: ContainerWrite<'_>,
         (books, priority): (Option<&[u64]>, Option<u32>),
+    ) -> DomainResult<(u64, ActivityEvent)> {
+        self.insert_container_on_with_slug_options(
+            db,
+            actor,
+            (kind, book),
+            input,
+            (books, priority),
+            SlugOptions::default(),
+        )
+        .await
+    }
+
+    pub(crate) async fn insert_container_on_with_slug_options(
+        &self,
+        db: &mut DbConn,
+        actor: &UserContext,
+        (kind, book): (EntityType, Option<u64>),
+        input: ContainerWrite<'_>,
+        (books, priority): (Option<&[u64]>, Option<u32>),
+        slug_options: SlugOptions<'_>,
     ) -> DomainResult<(u64, ActivityEvent)> {
         if books.is_some() && kind != EntityType::Shelf {
             return Err(DomainError::Invalid("only shelves support book memberships"));
@@ -1519,7 +1584,7 @@ impl Repository {
             _ => return Err(DomainError::Invalid("invalid container parent")),
         };
         let slug = SlugGenerator(self)
-            .entity_slug(db, kind, book, name, None)
+            .entity_slug_with_options(db, kind, book, name, None, slug_options)
             .await?;
         let id = self
             .entity_insert(
@@ -1697,6 +1762,29 @@ impl Repository {
         books: Option<&[u64]>,
         (destination, priority): (Option<u64>, Option<u32>),
     ) -> DomainResult<(Entity, Vec<ActivityEvent>)> {
+        self.update_container_on_with_slug_options(
+            db,
+            actor,
+            key,
+            input,
+            books,
+            (destination, priority),
+            SlugOptions::default(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn update_container_on_with_slug_options(
+        &self,
+        db: &mut DbConn,
+        actor: &UserContext,
+        key: EntityKey,
+        input: ContainerWrite<'_>,
+        books: Option<&[u64]>,
+        (destination, priority): (Option<u64>, Option<u32>),
+        slug_options: SlugOptions<'_>,
+    ) -> DomainResult<(Entity, Vec<ActivityEvent>)> {
         if key.kind == EntityType::Page {
             return Err(DomainError::Invalid("expected a container"));
         }
@@ -1740,7 +1828,8 @@ impl Repository {
             self.require_mirror_editable(db, key).await?;
         }
         if let Some(name) = input.name() {
-            self.rename(db, &mut row, name).await?;
+            self.rename_with_slug_options(db, &mut row, name, slug_options)
+                .await?;
         }
         self.store_container(db, actor, key, &input, true).await?;
         let table = self.table("entities");
@@ -1889,10 +1978,28 @@ impl Repository {
     }
 
     pub(crate) async fn rename(&self, db: &mut DbConn, entity: &mut Entity, name: &str) -> DomainResult<()> {
+        self.rename_with_slug_options(db, entity, name, SlugOptions::default())
+            .await
+    }
+
+    pub(crate) async fn rename_with_slug_options(
+        &self,
+        db: &mut DbConn,
+        entity: &mut Entity,
+        name: &str,
+        slug_options: SlugOptions<'_>,
+    ) -> DomainResult<()> {
         validate_name(name)?;
         if entity.name != name.trim() || entity.slug.is_empty() {
             let slug = SlugGenerator(self)
-                .entity_slug(db, entity.key.kind, entity.book_id, name, Some(entity.key.id))
+                .entity_slug_with_options(
+                    db,
+                    entity.key.kind,
+                    entity.book_id,
+                    name,
+                    Some(entity.key.id),
+                    slug_options,
+                )
                 .await?;
             if slug != entity.slug {
                 SlugHistory(self).record(db, entity).await?;

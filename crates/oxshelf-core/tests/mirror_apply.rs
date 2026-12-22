@@ -1943,3 +1943,180 @@ async fn skip_oversized_preserves_idempotence_with_colliding_chapter_slugs() -> 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn skip_oversized_preserves_idempotence_when_removed_chapter_frees_colliding_slug() -> Result {
+    const LIMIT: usize = 2 * 1024 * 1024;
+    let pool = DbPool::connect(DbKind::Sqlite, "sqlite::memory:", 1).await?;
+    let prefix = Default::default();
+    schema::migrate_db(&pool, &prefix).await?;
+    let config =
+        OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("APP_URL", "https://wiki.example.test")])?;
+    let repo = Repository::new(pool, prefix).with_auth_options(&config);
+    let actor = repo.user_context(1).await?;
+    let book = repo
+        .create_book(
+            &actor,
+            &ContainerInput {
+                name: "Guide",
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    let initial = tempfile::tempdir()?;
+    fs::create_dir_all(initial.path().join("Chap"))?;
+    fs::write(initial.path().join("Chap/old.md"), "# Old\n")?;
+    let skip_opts = Options::default().with_skip_oversized(true);
+    let first = run(&repo, &actor, &book.entity.slug, initial.path(), &skip_opts).await?;
+    assert_eq!(first.chapters.created, 1);
+    assert_eq!(first.pages.created, 1);
+
+    // Replace `Chap/old.md` with unrelated `chap/new.md` linking to `../chap/`,
+    // padded to fit `/books/guide/chapter/chap` exactly and overflow a suffixed slug.
+    let next = tempfile::tempdir()?;
+    fs::create_dir_all(next.path().join("chap"))?;
+    let short_url = "https://wiki.example.test/books/guide/chapter/chap";
+    let link = r#"<p><a href="../chap/">C</a></p>"#;
+    let pad = LIMIT - ("<p></p>\n".len() + link.len() - "../chap/".len() + short_url.len());
+    fs::write(
+        next.path().join("chap/new.md"),
+        format!("{link}<p>{}</p>", "n".repeat(pad)),
+    )?;
+
+    let replaced = run(&repo, &actor, &book.entity.slug, next.path(), &skip_opts).await?;
+    assert_eq!(
+        replaced.chapters.created, 1,
+        "new chap should reuse freed slug `chap`: {replaced}"
+    );
+    assert_eq!(replaced.chapters.removed, 1, "{replaced}");
+    assert_eq!(
+        replaced.pages.created, 1,
+        "chap/new.md should commit immediately with slug `chap`: {replaced}"
+    );
+    assert!(replaced.warnings.is_empty(), "{replaced}");
+
+    let chapters = repo.list_visible_entities(&actor, EntityType::Chapter).await?;
+    assert_eq!(chapters.len(), 1);
+    assert_eq!(chapters[0].slug, "chap");
+
+    let rerun = run(&repo, &actor, &book.entity.slug, next.path(), &skip_opts).await?;
+    assert!(!rerun.has_changes(), "rerun must be idempotent: {rerun}");
+    assert!(rerun.warnings.is_empty(), "{rerun}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn skip_oversized_rewrites_external_links_to_preserved_renamed_chapter_slug() -> Result {
+    const LIMIT: usize = 2 * 1024 * 1024;
+    let pool = DbPool::connect(DbKind::Sqlite, "sqlite::memory:", 1).await?;
+    let prefix = Default::default();
+    schema::migrate_db(&pool, &prefix).await?;
+    let config =
+        OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("APP_URL", "https://wiki.example.test")])?;
+    let repo = Repository::new(pool, prefix).with_auth_options(&config);
+    let actor = repo.user_context(1).await?;
+    let mirrored = repo
+        .create_book(
+            &actor,
+            &ContainerInput {
+                name: "Guide",
+                ..Default::default()
+            },
+        )
+        .await?;
+    let external = repo
+        .create_book(
+            &actor,
+            &ContainerInput {
+                name: "External",
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    // Seed two existing mirrored chapters: `Chap` (already holding slug `chap`)
+    // and `origin` (slug `origin`), with an external page linking to
+    // `/books/guide/chapter/origin`.
+    let initial = tempfile::tempdir()?;
+    fs::create_dir_all(initial.path().join("Chap"))?;
+    fs::write(initial.path().join("Chap/a.md"), "# A\n")?;
+    fs::create_dir_all(initial.path().join("origin"))?;
+    fs::write(
+        initial.path().join("origin/keep.md"),
+        "---\nid: keep-1\n---\n# Keep\n",
+    )?;
+    let skip_opts = Options::default().with_skip_oversized(true);
+    run(&repo, &actor, &mirrored.entity.slug, initial.path(), &skip_opts).await?;
+
+    let repo_with_hooks = repo
+        .clone()
+        .with_domain_hook(ReferenceUpdater::from_config(&config));
+    let ext_page = repo_with_hooks
+        .create_page(
+            &actor,
+            external.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("Referrer"),
+                html: Some(
+                    r#"<p><a href="https://wiki.example.test/books/guide/chapter/origin">Origin</a></p>"#,
+                ),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    // Rename `origin/` -> `chap/` (same page `keep-1` matches existing chapter via majority)
+    // while `Chap` still holds slug `chap` on Pass 0 (pushing renamed `chap` to `chap-XXX`)
+    // and `Chap/a.md` overflows against `chap-XXX`. On Pass 1, `Chap/a.md` is skipped and
+    // `Chap` moves into removals, yet renamed `chap` preserves `chap-XXX` BEFORE rename hooks
+    // run, so the external link must point directly to `chap-XXX`.
+    let next = tempfile::tempdir()?;
+    fs::create_dir_all(next.path().join("Chap"))?;
+    fs::create_dir_all(next.path().join("chap"))?;
+    fs::write(next.path().join("chap/keep.md"), "---\nid: keep-1\n---\n# Keep\n")?;
+    let short_url = "https://wiki.example.test/books/guide/chapter/chap";
+    let a_link = r#"<p><a href="../chap/">C</a></p>"#;
+    let a_pad = LIMIT - ("<p></p>\n".len() + a_link.len() - "../chap/".len() + short_url.len());
+    fs::write(
+        next.path().join("Chap/a.md"),
+        format!("{a_link}<p>{}</p>", "a".repeat(a_pad)),
+    )?;
+
+    let report = run(
+        &repo_with_hooks,
+        &actor,
+        &mirrored.entity.slug,
+        next.path(),
+        &skip_opts,
+    )
+    .await?;
+    assert_eq!(report.warnings.len(), 1, "{report}");
+
+    let chapters = repo.list_visible_entities(&actor, EntityType::Chapter).await?;
+    let chapter = chapters
+        .iter()
+        .find(|c| c.book_id == Some(mirrored.entity.key.id))
+        .ok_or("missing renamed chapter")?;
+    assert!(
+        chapter.slug.starts_with("chap-") && chapter.slug.len() > "chap".len(),
+        "renamed chapter must preserve suffixed slug across retry, got `{}`",
+        chapter.slug
+    );
+    let expected_url = format!(
+        "https://wiki.example.test/books/{}/chapter/{}",
+        mirrored.entity.slug, chapter.slug
+    );
+    let refreshed_ext = repo
+        .page(ext_page.entity.key.id)
+        .await?
+        .ok_or("missing external page")?;
+    assert!(
+        refreshed_ext.html.contains(&expected_url),
+        "external link must match final preserved chapter slug `{}`: {}",
+        chapter.slug,
+        refreshed_ext.html
+    );
+    Ok(())
+}
