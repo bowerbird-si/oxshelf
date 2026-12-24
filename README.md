@@ -11,8 +11,10 @@ Rust port of [`github.com/BookStackApp/BookStack`](https://github.com/BookStackA
 <!-- kit:install -->
 - Install from crates.io with `cargo install --locked oxshelf`.
 - Download an archive for your platform from [GitHub Releases](https://github.com/bowerbird-si/oxshelf/releases).
-- Run the image with `docker run ghcr.io/bowerbird-si/oxshelf:0.5.0`.
+- Run the image with `docker run ghcr.io/bowerbird-si/oxshelf:0.6.0`.
 <!-- /kit:install -->
+
+Note: the GHCR container image is not publicly pullable yet ([#65](https://github.com/bowerbird-si/oxshelf/issues/65)). Until package visibility is set to public, install from crates.io, download an archive from GitHub Releases, or build from source (`cargo build --locked --release -p oxshelf --bin oxshelf`).
 
 For container deployments with persistent `/data` volumes and required database/URL environment variables, follow the [container recipe in CLI and Operations](docs/cli-and-operations.md#container-deployment-with-data-volume).
 
@@ -91,7 +93,7 @@ See [Migrating from PHP](docs/migrating-from-php.md) for the full comparison tab
 <!-- kit:compatibility -->
 | Crate | Framework | Lowest supported | Latest tested | MSRV |
 | --- | --- | --- | --- | --- |
-| `oxshelf` | `laravel-rust` 0.4 | 0.4.0 | 0.4.0 | 1.99 |
+| `oxshelf` | `laravel-rust` 0.5 | 0.5.0 | 0.5.0 | 1.99 |
 | `oxshelf-cache` | none | — | — | 1.99 |
 | `oxshelf-core` | none | — | — | 1.99 |
 | `oxshelf-lang` | none | — | — | 1.99 |

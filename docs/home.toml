@@ -2,7 +2,7 @@
 # The docs overview is docs/index.md. Keep every claim and example in step with the README.
 
 tagline = "A self-hosted knowledge base and wiki compatible with BookStack v26.09.3."
-lead = "OxShelf is a Rust port of BookStack v26.09.3 built on Laravel for Rust 0.4. It runs on PostgreSQL, SQLite, MySQL 8.0+, or MariaDB 10.6+, embeds a strict-CSP Inertia.js + Vue 3 interface, TipTap v3 block and CodeMirror 6 Markdown editors, threaded comments, nested sub-pages, [[wikilinks]], optional RRF hybrid search, OpenAPI 3.1 + Scalar docs, signed webhooks, watch digests, templates, icons, and 53 locales in a single executable, plus an OAuth 2.1 MCP server and OpenTelemetry tracing."
+lead = "OxShelf is a Rust port of BookStack v26.09.3 built on Laravel for Rust 0.5. It runs on PostgreSQL, SQLite, MySQL 8.0+, or MariaDB 10.6+, embeds a strict-CSP Inertia.js + Vue 3 interface, TipTap v3 block and CodeMirror 6 Markdown editors, threaded comments, nested sub-pages, [[wikilinks]], optional RRF hybrid search, OpenAPI 3.1 + Scalar docs, signed webhooks, watch digests, templates, icons, and 53 locales in a single executable, plus an OAuth 2.1 MCP server and OpenTelemetry tracing."
 install = "cargo install --locked oxshelf"
 
 [[feature]]
@@ -34,7 +34,7 @@ title = "Boot a local SQLite wiki"
 text = "Install the single binary from crates.io, set local SQLite environment variables (or configure PostgreSQL / MySQL / MariaDB), initialize the schema, create an administrator, and start the HTTP server."
 lang = "sh"
 code = """
-cargo install --locked oxshelf@0.5
+cargo install --locked oxshelf@0.6
 export APP_ENV=local APP_URL=http://127.0.0.1:8080 DB_CONNECTION=sqlite DB_DATABASE=./oxshelf.sqlite
 oxshelf migrate
 oxshelf bookstack:create-admin

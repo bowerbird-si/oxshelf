@@ -35,10 +35,6 @@ skip = [
     { name = "getrandom", version = "=0.3.4" },
     { name = "hashbrown", version = "=0.16.1" },
     { name = "io-lifetimes", version = "=2.0.4" },
-    { name = "jiff", version = "=0.2.46" },
-    { name = "jiff-core", version = "=0.1.8" },
-    { name = "jiff-tzdb", version = "=0.1.10" },
-    { name = "jiff-tzdb-platform", version = "=0.1.3" },
     # The published image codec stack and the framework backtrace use different miniz API lines.
     { name = "miniz_oxide", version = "=0.8.9" },
     { name = "rand", version = "=0.9.5" },
