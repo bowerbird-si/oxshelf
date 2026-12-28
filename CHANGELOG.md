@@ -6,6 +6,48 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-28
+
+Requires `laravel-rust` 0.7 and `oxblade` 0.9.
+
+### Changed
+
+- **Breaking:** Update framework, template, and ecosystem dependencies across the workspace and fuzz
+  manifests to Laravel for Rust `0.7` (`laravel-rust` 0.7, `oxblade` 0.9, `oxblade-basecoat` 0.6,
+  `oxblade-icons` 0.8, `laravel-rust-mcp-oauth` 0.6, `laravel-rust-image` 0.6,
+  `laravel-rust-oidc-core` 0.6, `laravel-rust-pdf-core` 0.6, `laravel-rust-purifier` 0.5,
+  `laravel-rust-htmldiff` 0.5, `laravel-rust-html-to-markdown` 0.5, `laravel-rust-format-core` 0.5,
+  `laravel-rust-markdown-core` 0.5, `laravel-rust-qrcode-core` 0.5, `laravel-rust-google2fa-core` 0.5,
+  `laravel-rust-ldap-core` 0.5, `laravel-rust-saml2-core` 0.5,
+  `laravel-rust-socialite-providers-core` 0.5, and `laravel-rust-yaml-core` 0.3). Public library
+  APIs now re-export and accept `laravel-rust` 0.7, `oxblade` 0.9, and the updated dependency types.
+
+### Migration from 0.6
+
+For standalone `oxshelf` binary deployments, install `oxshelf` `0.7.0` directly (`cargo install --locked oxshelf@0.7`
+or GitHub Releases archives). No new database migrations are added in `0.7.0`.
+
+If you depend on `oxshelf` or `oxshelf-core` as a Rust library, update `laravel-rust`, `oxblade`, and
+`oxshelf` together:
+
+Before:
+
+```toml
+[dependencies]
+laravel-rust = "0.5"
+oxblade = "0.8"
+oxshelf = "0.6"
+```
+
+After:
+
+```toml
+[dependencies]
+laravel-rust = "0.7"
+oxblade = "0.9"
+oxshelf = "0.7"
+```
+
 ## [0.6.0] - 2026-12-24
 
 Requires `laravel-rust` 0.5 and `oxblade` 0.8.
