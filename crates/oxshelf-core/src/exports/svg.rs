@@ -12,6 +12,9 @@ pub(crate) fn sanitize(bytes: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let xml = std::str::from_utf8(bytes).ok()?;
+    if xml.matches("xmlns").nth(256).is_some() {
+        return None;
+    }
     let doc = roxmltree::Document::parse_with_options(
         xml,
         roxmltree::ParsingOptions {
@@ -236,6 +239,15 @@ fn valid_color_component(token: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limit_xml_namespace_declarations() {
+        let declarations = (0..256)
+            .map(|i| format!(" xmlns:p{i}='urn:{i}'"))
+            .collect::<String>();
+        assert!(sanitize(format!("<svg{declarations}/>").as_bytes()).is_some());
+        assert!(sanitize(format!("<svg{declarations} xmlns:q='q'/>").as_bytes()).is_none());
+    }
 
     #[test]
     fn use_prefers_unqualified_href_and_emits_it_once() -> Result<(), Box<dyn std::error::Error>> {
