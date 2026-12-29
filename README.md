@@ -11,7 +11,7 @@ Rust port of [`github.com/BookStackApp/BookStack`](https://github.com/BookStackA
 <!-- kit:install -->
 - Install from crates.io with `cargo install --locked oxshelf`.
 - Download an archive for your platform from [GitHub Releases](https://github.com/bowerbird-si/oxshelf/releases).
-- Run the image with `docker run ghcr.io/bowerbird-si/oxshelf:0.7.0`.
+- Run the image with `docker run ghcr.io/bowerbird-si/oxshelf:0.7.1`.
 <!-- /kit:install -->
 
 Note: the GHCR container image is not publicly pullable yet ([#65](https://github.com/bowerbird-si/oxshelf/issues/65)). Until package visibility is set to public, install from crates.io, download an archive from GitHub Releases, or build from source (`cargo build --locked --release -p oxshelf --bin oxshelf`).
@@ -102,7 +102,7 @@ See [Migrating from PHP](docs/migrating-from-php.md) for the full comparison tab
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-801 tests · 35 PHP fixtures · 19 fuzz targets (counted by `kit readme`)
+802 tests · 35 PHP fixtures · 19 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->
