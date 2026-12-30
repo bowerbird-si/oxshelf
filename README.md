@@ -130,9 +130,9 @@ The database baseline and differential oracle come from [BookStack v26.09.3](htt
 ## Status and licence
 
 <!-- kit:licence -->
-Licence: `MIT AND Apache-2.0 AND BSD-3-Clause AND ISC AND OFL-1.1`. The [MIT licence](LICENSE) covers the code.
+Licence: `MIT AND Apache-2.0 AND BSD-3-Clause AND ISC AND OFL-1.1`. See the [MIT licence](LICENSE).
 
-- `oxshelf`: `MIT AND Apache-2.0 AND BSD-3-Clause AND ISC AND OFL-1.1`. See [NOTICE](https://github.com/bowerbird-si/oxshelf/blob/main/crates/oxshelf/NOTICE) and [LICENSES/](https://github.com/bowerbird-si/oxshelf/tree/main/crates/oxshelf/LICENSES/) for bundled data.
+- `oxshelf`: `MIT AND Apache-2.0 AND BSD-3-Clause AND ISC AND OFL-1.1`. See [NOTICE](https://github.com/bowerbird-si/oxshelf/blob/main/crates/oxshelf/NOTICE) and [LICENSES/](https://github.com/bowerbird-si/oxshelf/tree/main/crates/oxshelf/LICENSES/) for third-party licences.
 - `oxshelf-cache`: `MIT`.
 - `oxshelf-core`: `MIT`.
 - `oxshelf-lang`: `MIT`.

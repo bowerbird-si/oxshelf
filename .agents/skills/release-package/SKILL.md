@@ -23,7 +23,7 @@ effective settings.
   branch protection and ruleset settings, including any required reviews and bypass actors.
   It also reports whether GitHub immutable releases are enabled when the API exposes it.
 
-- The `release` environment allows deployments from `main` only. It has no required reviewers.
+- The `release` environment allows `main` and any [protected support branches](support-lines.md). It has no required reviewers.
   Release runs don't check this, so run setup again after changing or recreating the environment.
 - If the repository or organisation limits which actions may run, every action and reusable
   workflow the package's workflows use must be allowed, including those inside the kit's reusable
@@ -41,6 +41,24 @@ effective settings.
   the workflow filename `release.yml` and the environment `release`. Enable Trusted Publishing
   Only. Confirm the configuration in the crate's settings.
 - Give every crate a GitHub team owner and two named owners with a recovery path.
+
+## Patch an older line
+
+Check the support dates in `SECURITY.md` on `main`. Follow [support branch setup](support-lines.md)
+to protect and create `release/X.Y` at the last tag of that line. Keep the same crates.io trusted
+publisher, workflow filename and environment. Bootstrap stays on `main`.
+
+1. Branch from `release/X.Y`, upgrade the kit on the working branch and backport the fix.
+   Fetch all tags. Run `scripts/kit release --line X.Y --apply`, then `scripts/kit readme`.
+   The kit compares against the last stable tag of that line and permits only its next patch.
+2. Review the release PR against `release/X.Y`. Fast-forward the green commit and finish setup.
+   Keep the branch at that commit throughout the run.
+3. Dispatch with `gh workflow run release.yml --ref release/X.Y -f version=X.Y.Z`.
+   For recovery use the same branch and add `-f recover=true`. In the verification commands below
+   replace both occurrences of `refs/heads/main` with that exact support ref.
+4. Check the registry and the release assets. The GitHub release leaves Latest unchanged.
+   Copy the dated entry into the changelog on `main` below the newer versions. Keep the docs
+   catalogue on the newest line.
 
 ## 2. Prepare
 
@@ -60,13 +78,16 @@ release. Do an independent port or design
 review for a first release and for 1.0.
 
 Run `scripts/kit release` to see the proposed version and changelog. On the release branch,
-run `scripts/kit release --apply` to update the manifests and changelog. Review the draft,
-including **Breaking:** markers and before-and-after migration examples for breaking changes.
+run `scripts/kit release --apply` to update the manifests and changelog. The command moves
+hand-written Unreleased entries into the dated section verbatim. It drafts entries from commits
+only when Unreleased is empty. Review the release notes, including **Breaking:** markers and
+before-and-after migration examples for breaking changes.
 A first release's draft leaves out `fix:` commits, which fixed unreleased work; breaking fixes stay,
 under Changed. A `Changelog: skip` trailer leaves a commit out of any draft without changing the version.
 The command also updates the supported-versions table in `SECURITY.md`. When the release starts a new
 minor or major line, set the previous line's end date by hand (the `versioning` skill).
 `kit release --apply` also sets `[readme] listed = true` at the first release.
+For apps with an image, it updates versioned image references in the README and Markdown guides.
 In the same pull request:
 
 - set `[package] status` to `alpha`, `beta` or `stable` for the first release. The dated changelog
@@ -117,8 +138,10 @@ Verify adds the executable and bundled files to `/opt/app` and exports the OCI i
 publishing job uses checksum-pinned ORAS to copy the image and push its attestation to GHCR. It
 refuses to overwrite a different version-tag digest.
 GHCR does not offer a conditional tag write. Do not write the same tag outside this workflow.
-The first push creates a private GHCR package: an organisation owner links it to the repository and
-sets it to public once. `scripts/kit release --setup` checks that anyone can pull it.
+The first push creates a private GHCR package. Finalize checks that the version tag can be pulled
+anonymously. If the check fails because the package is private, an organisation owner sets its
+visibility to Public in the package settings and re-runs the release with `recover=true`. Recovery
+also checks the public tag before reporting that all channels are already published.
 
 Recovery uses the original crate bundle, binary archives and OCI layout. It checks every enabled
 channel, including the image's GHCR attestation. It can finish a missing upload, image push or
